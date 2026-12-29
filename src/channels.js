@@ -84,12 +84,19 @@ export function inPlace(all, byId, place, { favourites, recent }) {
 }
 export const inCategory = (list, category) => (category ? list.filter(within(category)) : list);
 
+/** The user's own channels, for the pane beside the large picture: the favourites, what was
+    watched last, and until there are enough of them some of the country and of the world. */
+export function ownChannels(all, byId, prefs, lives, n = 8) {
+  const country = all.filter((c) => c.country === prefs.country && lives(c)).slice(0, 3);
+  return [...new Set([...known(byId, prefs.favourites), ...known(byId, prefs.recent), ...country, ...known(byId, WORLD)])].filter(lives).slice(0, n);
+}
+
 /** The rows of the home page: `[{ place, category, name, list }]`. */
 export function homeRows(all, byId, prefs, lives) {
   const rows = [
+    { place: { kind: "country", value: prefs.country }, list: all.filter((c) => c.country === prefs.country) },
     { place: { kind: "recent" }, list: known(byId, prefs.recent) },
     { place: { kind: "favourites" }, list: known(byId, prefs.favourites) },
-    { place: { kind: "country", value: prefs.country }, list: all.filter((c) => c.country === prefs.country) },
     { place: { kind: "all" }, name: tr("World"), list: known(byId, WORLD) },
     ...["news", "sports", "movies", "music", "kids", "documentary", "entertainment"].map((category) => ({ place: { kind: "all" }, category, list: inCategory(all, category) })),
   ];

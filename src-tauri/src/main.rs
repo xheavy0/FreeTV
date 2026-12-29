@@ -2,6 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod catalogue;
+mod disks;
+mod guide;
 mod health;
 mod logos;
 mod player;
@@ -10,8 +12,10 @@ mod surface;
 mod vlc;
 
 use catalogue::{Catalogue, Channel, Source};
+use guide::{Guide, Programme, Wish};
 use player::{Order, Shape};
 use shift::Shift;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, mpsc::Sender};
 use std::time::Duration;
@@ -21,6 +25,7 @@ struct App {
     http: reqwest::Client,
     cache: PathBuf,
     checks: health::Checks,
+    guide: Guide,
     orders: OnceLock<Mutex<Sender<Order>>>,
     shift: Arc<Shift>,
     /// libVLC's version, or why there is no player.
@@ -72,6 +77,12 @@ async fn check(app: State<'_, App>, source: Source) -> Result<health::Health, ()
     Ok(health::check(&app.checks, &app.http, &source).await)
 }
 
+/// What these channels show now, as far as it is known.
+#[tauri::command]
+async fn guide(app: State<'_, App>, wishes: Vec<Wish>) -> Result<HashMap<String, Programme>, ()> {
+    Ok(app.guide.now(&app.http, &wishes).await)
+}
+
 #[tauri::command]
 fn play(app: State<App>, token: u64, sources: Vec<Source>, first: usize) {
     app.order(Order::Play { token, sources, first });
@@ -111,6 +122,25 @@ fn seek(app: State<App>, second: u64) {
 #[tauri::command]
 fn live(app: State<App>) {
     app.order(Order::Live);
+}
+/// The disks that can keep what is rewound.
+#[tauri::command]
+async fn disks(app: State<'_, App>) -> Result<Vec<disks::Disk>, ()> {
+    Ok(disks::all(&app.cache))
+}
+/// Where it is kept from now on (disks.rs). Until the page says it, nothing is.
+#[tauri::command]
+fn keep(app: State<App>, place: String) -> Result<(), String> {
+    let kept = match disks::folder(&app.cache, &place) {
+        // Where nothing was chosen, the program's own folder is there for a disk that is not to be written to.
+        Ok(folder) => app.shift.keep(folder).or_else(|e| if place.is_empty() { app.shift.keep(Some(shift::folder(&app.cache))) } else { Err(e) }).map_err(|e| e.to_string()),
+        // Nothing goes to the old place when the new one is not there.
+        Err(e) => app.shift.keep(None).map_err(|e| e.to_string()).and(Err(e)),
+    };
+    if kept != Ok(false) {
+        app.order(Order::Again);
+    }
+    kept.map(drop)
 }
 /// Null while libVLC still starts.
 #[tauri::command]
@@ -165,12 +195,14 @@ fn main() {
                 responder.respond(logos::answer(&app.http, &app.cache, &url).await);
             });
         })
-        .invoke_handler(tauri::generate_handler![channels, playlist, check, play, stop, pause, volume, mute, shape, audio_track, subtitle, seek, live, engine])
+        .invoke_handler(tauri::generate_handler![channels, playlist, check, guide, play, stop, pause, volume, mute, shape, audio_track, subtitle, seek, live, disks, keep, engine])
         .setup(|app| {
             let http = http()?;
             let cache = app.path().app_cache_dir()?;
-            let shift = Arc::new(Shift::new(http.clone(), tauri::async_runtime::handle().inner().clone(), shift::folder(&cache))?);
-            app.manage(App { http, shift, cache, checks: Default::default(), orders: OnceLock::new(), engine: Mutex::default() });
+            let shift = Arc::new(Shift::new(http.clone(), tauri::async_runtime::handle().inner().clone())?);
+            // What an earlier run left, if it was ended the hard way.
+            let _ = std::fs::remove_dir_all(shift::folder(&cache));
+            app.manage(App { http, shift, cache, checks: Default::default(), guide: Guide::default(), orders: OnceLock::new(), engine: Mutex::default() });
             begin(app.handle())
         })
         .on_window_event(|window, event| {

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
-import { ArrowsClockwise, EyeSlash, FilmStrip, GearSix, HandPointing, ListPlus, MapPin, MonitorPlay, Playlist, Translate, X } from "@phosphor-icons/react";
+import { ArrowsClockwise, ClockCounterClockwise, EyeSlash, FilmStrip, GearSix, HandPointing, ListPlus, MapPin, MonitorPlay, Playlist, Translate, X } from "@phosphor-icons/react";
+import { invoke } from "./bridge";
 import { HOVERS } from "./prefs";
 import Select from "./Select.jsx";
 import { count, LANGUAGES, tr } from "./words";
@@ -20,10 +21,12 @@ const Switch = ({ on, set, name }) => (
   </button>
 );
 
-export default function Settings({ prefs, change, list, countries, engine, close }) {
+export default function Settings({ prefs, change, list, countries, engine, unkept, close }) {
   const ref = useRef(null);
   const [url, setUrl] = useState("");
+  const [disks, setDisks] = useState([]);
   useEffect(() => ref.current.showModal(), []);
+  useEffect(() => void invoke("disks").then((d) => setDisks(d || [])), []);
   const add = (e) => {
     e.preventDefault();
     const at = url.trim();
@@ -71,6 +74,14 @@ export default function Settings({ prefs, change, list, countries, engine, close
           <Row icon={EyeSlash} name={tr("Hide channels that do not answer")} about={tr("They are asked again after a day.")}>
             <Switch on={prefs.hide} set={(hide) => change({ hide })} name={tr("Hide channels that do not answer")} />
           </Row>
+          <Row icon={ClockCounterClockwise} name={tr("Rewinding")} about={unkept ? tr("This disk cannot be written to, so nothing is kept.") : prefs.rewind === "off" ? tr("Live TV plays without a timeline, and nothing is written to a disk.") : tr("The channel that plays is kept there, up to 4 GB, and deleted when you leave it.")}>
+            <Select
+              value={prefs.rewind || disks.find((d) => d.own)?.letter || ""}
+              options={[...disks.map((d) => ({ value: d.letter, name: tr("{disk}: · {n} GB free", { disk: d.letter, n: count(Math.floor(d.free / 2 ** 30)) }) })), { value: "off", name: tr("Off") }]}
+              label={tr("Rewinding")}
+              onChange={(rewind) => change({ rewind })}
+            />
+          </Row>
           <h3>{tr("Your playlists")}</h3>
           {prefs.playlists.map((at) => (
             <Row key={at} icon={Playlist} name={at} about={about(at)}>
@@ -91,7 +102,7 @@ export default function Settings({ prefs, change, list, countries, engine, close
               {tr("Add")}
             </button>
           </form>
-          <Row icon={ArrowsClockwise} name={tr("List of channels")} about={list.fetched ? tr("From {date}: iptv-org, Free-TV, Famelack, Kodinerds, TDTChannels", { date: new Date(list.fetched * 1000).toLocaleString("en-GB", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }) }) : null}>
+          <Row icon={ArrowsClockwise} name={tr("List of channels")} about={list.fetched ? tr("From {date}: iptv-org, Free-TV, Famelack, Kodinerds, TDTChannels, Pluto TV, Samsung TV Plus, Roku", { date: new Date(list.fetched * 1000).toLocaleString("en-GB", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }) }) : null}>
             <button type="button" className="second" disabled={list.busy} onClick={list.renew}>
               {list.busy ? tr("Loads…") : tr("Renew")}
             </button>

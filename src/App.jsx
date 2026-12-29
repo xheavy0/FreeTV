@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke, win } from "./bridge";
-import { counted, homeRows, inCategory, inOrder, inPlace, search } from "./channels";
+import { counted, homeRows, inCategory, inOrder, inPlace, ownChannels, search } from "./channels";
 import { isDown, useHealth } from "./health";
 import { usePlayer } from "./player";
 import { HOVERS, usePrefs } from "./prefs";
@@ -66,6 +66,17 @@ export default function App() {
   speak(prefs.language);
   useEffect(() => document.documentElement.style.setProperty("--interaction", (HOVERS[prefs.hover] || HOVERS.gray)[1]), [prefs.hover]);
 
+  // Before anything plays: until then the program keeps nothing.
+  const [unkept, setUnkept] = useState(false);
+  useEffect(
+    () =>
+      void invoke("keep", { place: prefs.rewind }).then(
+        () => setUnkept(false),
+        () => setUnkept(true),
+      ),
+    [prefs.rewind],
+  );
+
   const all = useMemo(() => inOrder(list.channels, prefs.country), [list.channels, prefs.country]);
   const byId = useMemo(() => new Map(all.map((c) => [c.id, c])), [all]);
 
@@ -82,9 +93,11 @@ export default function App() {
   const shown = useMemo(() => inCategory(here, category), [here, category]);
   const rows = useMemo(() => (place.kind === "home" ? homeRows(all, byId, prefs, lives) : null), [all, byId, place, prefs.recent, prefs.favourites, prefs.country, prefs.language, lives]);
 
+  const own = useMemo(() => (place.kind === "home" ? ownChannels(all, byId, prefs, lives) : []), [all, byId, place, prefs.recent, prefs.favourites, prefs.country, lives]);
+
   // The channel in the large picture: the one chosen, or the one that plays if it is
   // among these, or the first that may play. While somebody types it does not change.
-  const these = useMemo(() => (rows ? rows.flatMap((r) => r.list) : shown), [rows, shown]);
+  const these = useMemo(() => (rows ? [...own, ...rows.flatMap((r) => r.list)] : shown), [rows, own, shown]);
   const first = these.find((c) => !isDown(c.id)) || (rows ? undefined : shown[0]);
   const on = player.channel;
   const stays = on && (place.kind === "search" || !first || these.some((c) => c.id === on.id));
@@ -213,7 +226,7 @@ export default function App() {
         <>
           <Browse
             countries={anywhere}
-            {...{ list, rows, here, shown, place, category, query, setQuery, hero, player, prefs, favour, alive }}
+            {...{ list, rows, own, here, shown, place, category, query, setQuery, hero, player, prefs, favour, alive }}
             sound={!quiet}
             setCategory={(k) => (place.kind === "home" ? go({ kind: "all" }, k) : (setCategory(k), setChosen(null)))}
             go={go}
@@ -232,7 +245,7 @@ export default function App() {
           {tr("The player did not start.")} <small>{player.failed}</small>
         </div>
       )}
-      {settings && <Settings {...{ prefs, change, list, countries }} engine={player.engine} close={() => setSettings(false)} />}
+      {settings && <Settings {...{ unkept, prefs, change, list, countries }} engine={player.engine} close={() => setSettings(false)} />}
     </div>
   );
 }

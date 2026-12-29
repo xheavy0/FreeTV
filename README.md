@@ -7,7 +7,7 @@
 **The world's free television channels in one Windows app**<br />
 Built with Rust and Tauri, played by the engine of VLC
 
-[![Download](https://img.shields.io/badge/Download-Windows%20x64-ffffff?style=flat-square&labelColor=16181d)](https://github.com/xheavy0/FreeTV/releases/latest) ![Channels](https://img.shields.io/badge/Channels-12%2C000%2B-f4f5f7?style=flat-square&labelColor=16181d) ![Countries](https://img.shields.io/badge/Countries-180%2B-f4f5f7?style=flat-square&labelColor=16181d) ![Rust 2024](https://img.shields.io/badge/Rust-2024-f4f5f7?style=flat-square&labelColor=16181d) ![Tauri v2](https://img.shields.io/badge/Tauri-v2-f4f5f7?style=flat-square&labelColor=16181d) ![libVLC](https://img.shields.io/badge/libVLC-3.0.24-f4f5f7?style=flat-square&labelColor=16181d)
+[![Download](https://img.shields.io/badge/Download-Windows%20x64-ffffff?style=flat-square&labelColor=16181d)](https://github.com/xheavy0/FreeTV/releases/latest) ![Channels](https://img.shields.io/badge/Channels-13%2C500%2B-f4f5f7?style=flat-square&labelColor=16181d) ![Countries](https://img.shields.io/badge/Countries-180%2B-f4f5f7?style=flat-square&labelColor=16181d) ![Rust 2024](https://img.shields.io/badge/Rust-2024-f4f5f7?style=flat-square&labelColor=16181d) ![Tauri v2](https://img.shields.io/badge/Tauri-v2-f4f5f7?style=flat-square&labelColor=16181d) ![libVLC](https://img.shields.io/badge/libVLC-3.0.24-f4f5f7?style=flat-square&labelColor=16181d)
 
 ![A tour of Free TV](docs/demo.webp)
 
@@ -21,10 +21,11 @@ Open the app, pick a channel, watch. There is no account, no subscription and no
 
 ## Features
 
-- **12,000+ channels from 180+ countries.** Five open lists are merged into one and refreshed every day. A channel that is in several of them is one card with several sources.
+- **13,500+ channels from 180+ countries.** Five open lists and the line-ups of three free services, Pluto TV, Samsung TV Plus and the Roku Channel, are merged into one and refreshed every day. A channel that is in several of them is one card with several sources.
 - **Pause and rewind live TV.** Go back to the moment you switched the channel on, up to two hours, and jump back to live with one click.
 - **Filters that work together.** Choose a country, a category, or both: *Germany + Sports*, *Japan + News*. Press `/` to search.
 - **Moves on by itself.** When a source does not answer, the next one is tried. Channels that stay silent are hidden for a day.
+- **On now.** Your favourites and what you watched last stand beside the picture, with the programme that is on, where the free services tell it.
 - **Live preview.** The chosen channel plays silently behind the page before you open it.
 - **Favourites and recently watched**, sound tracks, subtitles, picture shape and full screen.
 - **Your own lists.** Add the address of any M3U playlist in the settings.
@@ -40,7 +41,7 @@ Open the app, pick a channel, watch. There is no account, no subscription and no
 
 ## Install
 
-1. Download `Free.TV_0.1.0_x64-setup.exe` from the [latest release](https://github.com/xheavy0/FreeTV/releases/latest).
+1. Download `Free.TV_0.1.1_x64-setup.exe` from the [latest release](https://github.com/xheavy0/FreeTV/releases/latest).
 2. Run it. It installs for your user only and needs no administrator rights.
 
 The installer is not signed, so Windows SmartScreen may show a warning: choose **More info**, then **Run anyway**. Its SHA-256 is in the release notes, if you want to compare. Windows 10 or 11, 64-bit.
@@ -61,7 +62,7 @@ The installer is not signed, so Windows SmartScreen may show a warning: choose *
 - **Not every station is here.** The iptv-org database knows about 30,000 stations, and only about a third of them has a public stream. If you know the official stream of a missing one, [open an issue](https://github.com/xheavy0/FreeTV/issues) or add it to [`channels.m3u`](src-tauri/channels.m3u).
 - **Not every channel can be rewound.** It needs a stream with picture and sound together, which is about five of six. The others play live, without the timeline.
 - **Paid television is left out.** Public lists also hold copies of subscription channels that somebody passes on without a right to. Free TV filters them, together with the servers that spread them.
-- **Rewinding uses the disk**, up to 4 GB. It is deleted when you change the channel or close the app.
+- **Rewinding uses a disk**, up to 4 GB on the one that the app is installed on. It is deleted when you change the channel or close the app. *Settings › Rewinding* takes another disk, or turns it off.
 
 ## How it works
 
@@ -93,7 +94,7 @@ libVLC is fetched from VideoLAN's official NuGet package on the first run and ch
 
 ## Thanks to
 
-- The channel lists: [iptv-org](https://github.com/iptv-org/iptv), [Free-TV](https://github.com/Free-TV/IPTV), [Famelack](https://github.com/famelack/famelack-data), [Kodinerds](https://github.com/jnk22/kodinerds-iptv) and [TDTChannels](https://www.tdtchannels.com)
+- The channel lists: [iptv-org](https://github.com/iptv-org/iptv), [Free-TV](https://github.com/Free-TV/IPTV), [Famelack](https://github.com/famelack/famelack-data), [Kodinerds](https://github.com/jnk22/kodinerds-iptv), [TDTChannels](https://www.tdtchannels.com), and the line-ups of Pluto TV, Samsung TV Plus and the Roku Channel from [i.mjh.nz](https://github.com/matthuisman/i.mjh.nz)
 - [VideoLAN](https://www.videolan.org) for libVLC, [Tauri](https://tauri.app), [Phosphor Icons](https://phosphoricons.com) and [Noto Sans Georgian](https://github.com/notofonts/georgian)
 
 ## A word on content

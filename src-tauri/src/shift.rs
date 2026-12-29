@@ -8,7 +8,7 @@
 //! encrypted parts, DASH) libVLC opens itself, without rewinding.
 
 use crate::catalogue::Source;
-use crate::health::agent;
+use crate::health::{agent, send};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -57,7 +57,8 @@ struct Kept {
 
 pub struct Session {
     id: u64,
-    folder: PathBuf,
+    /// None: nothing of it is kept, and libVLC opens the stream itself.
+    folder: Option<PathBuf>,
     kept: Mutex<Kept>,
     changed: Notify,
     /// Its server said something.
@@ -115,7 +116,8 @@ impl Session {
 
     async fn add(&self, bytes: Vec<u8>, length: u64) -> std::io::Result<()> {
         static NUMBER: AtomicU64 = AtomicU64::new(0);
-        let file = self.folder.join(format!("{}.ts", NUMBER.fetch_add(1, Ordering::Relaxed)));
+        let Some(folder) = &self.folder else { return Err(std::io::ErrorKind::NotFound.into()) };
+        let file = folder.join(format!("{}.ts", NUMBER.fetch_add(1, Ordering::Relaxed)));
         tokio::fs::write(&file, &bytes).await?;
         let gone = {
             let mut kept = self.kept.lock().unwrap();
@@ -158,14 +160,17 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.close();
-        let _ = std::fs::remove_dir_all(&self.folder);
+        if let Some(folder) = &self.folder {
+            let _ = std::fs::remove_dir_all(folder);
+        }
     }
 }
 
 pub struct Shift {
     http: reqwest::Client,
     runtime: tokio::runtime::Handle,
-    folder: PathBuf,
+    /// None: nothing is kept, and there is no rewinding.
+    folder: Mutex<Option<PathBuf>>,
     port: u16,
     /// In every address: another program of this computer cannot guess it.
     secret: String,
@@ -174,10 +179,8 @@ pub struct Shift {
 }
 
 impl Shift {
-    pub fn new(http: reqwest::Client, runtime: tokio::runtime::Handle, folder: PathBuf) -> std::io::Result<Self> {
-        // What an earlier run left, if it was ended the hard way.
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder)?;
+    /// Nothing is kept until `keep` says where.
+    pub fn new(http: reqwest::Client, runtime: tokio::runtime::Handle) -> std::io::Result<Self> {
         let secret = {
             use std::hash::{BuildHasher, Hasher};
             // The standard library's own random keys, 128 bits of them.
@@ -199,7 +202,23 @@ impl Shift {
                 });
             }
         });
-        Ok(Self { http, runtime, folder, port, secret, now, count: AtomicU64::new(1) })
+        Ok(Self { http, runtime, folder: Mutex::default(), port, secret, now, count: AtomicU64::new(1) })
+    }
+
+    /// From the next stream on it is kept there, or nowhere. What was kept is thrown away,
+    /// with the stream that is on. Says whether anything changed.
+    pub fn keep(&self, folder: Option<PathBuf>) -> std::io::Result<bool> {
+        if *self.folder.lock().unwrap() == folder {
+            return Ok(false);
+        }
+        self.clean();
+        // Until it is known that the new one can be written to, nothing is kept.
+        *self.folder.lock().unwrap() = None;
+        if let Some(new) = &folder {
+            empty(new)?;
+        }
+        *self.folder.lock().unwrap() = folder;
+        Ok(true)
     }
 
     /// Begins to take a stream. What was taken before is thrown away.
@@ -207,7 +226,7 @@ impl Shift {
         let id = self.count.fetch_add(1, Ordering::Relaxed);
         let session = Arc::new(Session {
             id,
-            folder: self.folder.join(id.to_string()),
+            folder: self.folder.lock().unwrap().as_ref().map(|f| f.join(id.to_string())),
             kept: Mutex::new(Kept { stage: Stage::Asking, parts: VecDeque::new(), first: 0, bytes: 0 }),
             changed: Notify::new(),
             answered: AtomicBool::new(false),
@@ -215,7 +234,7 @@ impl Shift {
             task: Mutex::default(),
         });
         self.put(Some(session.clone()));
-        if !source.url.starts_with("http") || std::fs::create_dir_all(&session.folder).is_err() {
+        if !source.url.starts_with("http") || session.folder.as_ref().is_some_and(|f| std::fs::create_dir_all(f).is_err()) {
             session.set(Stage::Direct);
             return session;
         }
@@ -250,8 +269,18 @@ impl Shift {
     /// Throws away everything that is kept. For the end of the program.
     pub fn clean(&self) {
         self.close();
-        let _ = std::fs::remove_dir_all(&self.folder);
+        if let Some(folder) = &*self.folder.lock().unwrap() {
+            let _ = std::fs::remove_dir_all(folder);
+            // The folder around it on another disk, which goes only when it is empty.
+            let _ = folder.parent().map(std::fs::remove_dir);
+        }
     }
+}
+
+/// Makes the folder. What an earlier run left there goes, if it was ended the hard way.
+fn empty(folder: &Path) -> std::io::Result<()> {
+    let _ = std::fs::remove_dir_all(folder);
+    std::fs::create_dir_all(folder)
 }
 
 /// Answers libVLC: from the part that it asks for, on and on, as new ones come.
@@ -296,7 +325,7 @@ async fn ask(http: &reqwest::Client, url: &str, source: &Source) -> Result<reqwe
         ask = ask.header("Referer", from);
     }
     // Longer than the player waits when it has another source to go to.
-    match tokio::time::timeout(Duration::from_secs(20), ask.send()).await {
+    match tokio::time::timeout(Duration::from_secs(20), send(ask, 5)).await {
         Ok(Ok(answer)) if answer.status().is_success() => Ok(answer),
         _ => Err(Stage::Dead),
     }
@@ -331,12 +360,15 @@ async fn take(http: &reqwest::Client, source: &Source, session: &Session) -> Sta
             _ => break,
         }
     }
-    if is_ts(&start) && start.len() > PACKET {
+    if is_ts(&start) && start.len() > PACKET && session.folder.is_some() {
         return raw(answer, start, session).await;
     }
     if !start.starts_with(b"#EXTM3U") {
         let page = String::from_utf8_lossy(&start).trim_start().to_ascii_lowercase();
         return if start.is_empty() || page.starts_with("<!doctype html") || page.starts_with("<html") { Stage::Dead } else { Stage::Direct };
+    }
+    if session.folder.is_none() {
+        return Stage::Direct;
     }
     while let Ok(Ok(Some(part))) = tokio::time::timeout(Duration::from_secs(12), answer.chunk()).await {
         start.extend_from_slice(&part);
@@ -561,7 +593,29 @@ mod tests {
         let part = |i| Part { start: i as u64 * 6000, length: 6000, bytes: 1, file: PathBuf::new() };
         // The first ten are gone already.
         let kept = Kept { stage: Stage::Ready, parts: (10..10 + parts).map(part).collect(), first: 10, bytes: parts as u64 };
-        Session { id: 1, folder: std::env::temp_dir().join("freetv-none"), kept: Mutex::new(kept), changed: Notify::new(), answered: AtomicBool::new(false), over: AtomicBool::new(false), task: Mutex::default() }
+        Session { id: 1, folder: None, kept: Mutex::new(kept), changed: Notify::new(), answered: AtomicBool::new(false), over: AtomicBool::new(false), task: Mutex::default() }
+    }
+
+    #[tokio::test]
+    async fn moves_to_another_folder() {
+        let base = std::env::temp_dir().join(format!("freetv-keep-{}", std::process::id()));
+        let shift = Shift::new(crate::http().unwrap(), tokio::runtime::Handle::current()).unwrap();
+        let (one, two) = (base.join("one").join("live"), base.join("two").join("live"));
+        // What an earlier run left there goes.
+        std::fs::create_dir_all(one.join("1")).unwrap();
+        assert!(shift.keep(Some(one.clone())).unwrap());
+        assert!(one.exists() && !one.join("1").exists());
+        assert!(!shift.keep(Some(one.clone())).unwrap());
+        assert!(shift.keep(Some(two.clone())).unwrap());
+        assert!(two.exists() && !base.join("one").exists());
+        // Another file in the folder around it is not the program's.
+        std::fs::write(base.join("two").join("mine.txt"), "x").unwrap();
+        assert!(shift.keep(None).unwrap());
+        assert!(!two.exists() && base.join("two").join("mine.txt").exists());
+        // Where a file stands in the way, nothing is kept.
+        assert!(shift.keep(Some(base.join("two").join("mine.txt").join("live"))).is_err());
+        assert!(shift.folder.lock().unwrap().is_none());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

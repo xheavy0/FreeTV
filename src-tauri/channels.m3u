@@ -2,3 +2,40 @@
 # Streams that a broadcaster shows on its own site and that no open list has yet.
 #EXTINF:-1 tvg-id="Kolkheti89.ge" tvg-country="GE",Kolkheti 89
 https://kolkheti89.ge/tv/live.m3u8
+# Streams that iptv-org had in October 2026 and has no longer. All of them played on 30 December 2026.
+#EXTINF:-1 tvg-id="Canal17RTVD.do" tvg-country="DO",Canal 17 RTVD
+https://cdn.protvradiostream.com/rtvd17/ngrp:rtvd17_all/playlist.m3u8
+#EXTINF:-1 tvg-id="RadioMonumentalTV.ec" tvg-country="EC" group-title="Music",Radio Monumental TV
+https://cloud37.ecuatel.com/monumentaltv/live/manifest.m3u8
+#EXTINF:-1 tvg-id="AustralTV.ec" tvg-country="EC",Austral TV
+https://stmv3.voxtvhd.com.br/australtv/australtv/playlist.m3u8
+#EXTINF:-1 tvg-id="StudioPlusTV.ec" tvg-country="EC",Studio + TV
+https://vd01.streaminghd.net.ar:3113/hybrid/play.m3u8
+#EXTINF:-1 tvg-id="AagaazTimes.in" tvg-country="IN",Aagaaz Times
+https://live1.ottlive.co.in/aagaaztimes/index.m3u8
+#EXTINF:-1 tvg-id="ATNSamachar.in" tvg-country="IN",ATN Samachar
+https://newsliveindia.com:4433/atn/index.m3u8
+#EXTINF:-1 tvg-id="TTN24.in" tvg-country="IN",TTN24
+https://stream.joytvindia.com/stream/hls/ttn24/index.m3u8
+#EXTINF:-1 tvg-id="VRLive.in" tvg-country="IN",VR Live
+https://channel.vrlivegujarat.com/hls/vrchannel.m3u8
+#EXTINF:-1 tvg-id="IndiaTalkies.in" tvg-country="IN",India Talkies
+https://samitaorigin.tangotv.in/INDIATALKIES/SAMITAORIGIN/index.m3u8
+#EXTINF:-1 tvg-id="GospelTVIndia.in" tvg-country="IN",Gospel TV India
+https://server.livelegitpro.in:9899/gospeltv/index.m3u8
+#EXTINF:-1 tvg-id="SwastikTV.in" tvg-country="IN",Swastik TV
+https://server.playontv.in/swastiktv/index.m3u8
+#EXTINF:-1 tvg-id="DTVDenBosch.nl" tvg-country="NL",DTV Den Bosch
+https://rrr.sz.xlcdn.com/?account=dtvmaasland&file=dtv2&output=playlist.m3u8&protocol=https&service=wowza&type=live
+#EXTINF:-1 tvg-id="DTVMaashorst.nl" tvg-country="NL",DTV Maashorst
+https://rrr.sz.xlcdn.com/?account=dtvmaasland&file=dtv3&output=playlist.m3u8&protocol=https&service=wowza&type=live
+#EXTINF:-1 tvg-id="DTVOssBernheze.nl" tvg-country="NL",DTV Oss & Bernheze
+https://rrr.sz.xlcdn.com/?account=dtvmaasland&file=dtv1&output=playlist.m3u8&protocol=https&service=wowza&type=live
+#EXTINF:-1 tvg-id="HelloTaste.ro" tvg-country="RO",Hello Taste
+https://live77cdn2.antenaplay.ro/live2_fast/ch5/stream.m3u8
+#EXTINF:-1 tvg-id="Channel8Krasnoyarsk.ru" tvg-country="RU",Channel 8 Krasnoyarsk
+https://tshift-1.telecoma.tv/8channel/tracks-v1a1/mono.ts.m3u8
+#EXTINF:-1 tvg-id="TotalmusicConcerts.uk" tvg-country="UK",Totalmusic Concerts
+https://cdn.global.elektamedia.com/live/c7eds/Totalmusic_Concerts/SA_LIVE_hls_enc/master.m3u8
+#EXTINF:-1 tvg-id="TotalmusicDance.uk" tvg-country="UK",Totalmusic Dance
+https://cdn.global.elektamedia.com/live/c7eds/Totalmusic_Dance/SA_LIVE_hls_enc/master.m3u8

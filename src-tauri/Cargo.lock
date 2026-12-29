@@ -1055,8 +1055,9 @@ dependencies = [
 
 [[package]]
 name = "freetv"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
+ "flate2",
  "libloading 0.8.9",
  "percent-encoding",
  "reqwest 0.12.28",

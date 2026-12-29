@@ -21,7 +21,7 @@ pub enum Health {
     Down,
     /// The server refuses this country.
     Geo,
-    /// Not a web address: only the player can tell.
+    /// Not a web address, or a server with too much to do: only the player can tell.
     Unknown,
 }
 
@@ -48,12 +48,29 @@ pub fn agent(source: &Source) -> &str {
     source.agent.as_deref().unwrap_or("VLC/3.0.24 LibVLC/3.0.24")
 }
 
+/// Sends a wish. A server that has had too many of them at once is asked again a
+/// little later, so many times: thousands of channels stand behind the same few.
+pub async fn send(mut ask: reqwest::RequestBuilder, mut again: u32) -> reqwest::Result<reqwest::Response> {
+    loop {
+        let next = ask.try_clone();
+        let answer = ask.send().await?;
+        match next {
+            Some(next) if again > 0 && answer.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                let wait = answer.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(1u64);
+                tokio::time::sleep(Duration::from_secs(wait.clamp(1, 3))).await;
+                (ask, again) = (next, again - 1);
+            }
+            _ => return Ok(answer),
+        }
+    }
+}
+
 async fn head(http: &reqwest::Client, url: &str, source: &Source) -> Option<Head> {
     let mut ask = http.get(url).header("User-Agent", agent(source));
     if let Some(from) = &source.referrer {
         ask = ask.header("Referer", from);
     }
-    let mut answer = ask.send().await.ok()?;
+    let mut answer = send(ask, 2).await.ok()?;
     let kind = answer.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
     let (status, url) = (answer.status().as_u16(), answer.url().clone());
     let mut bytes = Vec::new();
@@ -77,6 +94,7 @@ fn first_variant(text: &str) -> Option<&str> {
 fn judge(head: &Head) -> Health {
     match head.status {
         403 | 451 => Health::Geo,
+        429 => Health::Unknown,
         200..=299 => {
             let start = String::from_utf8_lossy(&head.bytes[..head.bytes.len().min(256)]).trim_start_matches('\u{feff}').trim_start().to_ascii_lowercase();
             // A page instead of a stream: "this video is gone", a login, a parked domain.
@@ -138,6 +156,8 @@ mod tests {
         assert_eq!(answer(200, "video/mp2t", b""), Health::Down);
         assert_eq!(answer(404, "", b"x"), Health::Down);
         assert_eq!(answer(403, "", b"x"), Health::Geo);
+        // Too many wishes at once say nothing about the channel.
+        assert_eq!(answer(429, "", b"x"), Health::Unknown);
     }
 
     #[test]

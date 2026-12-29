@@ -2,8 +2,10 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import { CaretLeft, CaretRight, CircleNotch, MagnifyingGlass, Play, Plus, SpeakerHigh, Check, X } from "@phosphor-icons/react";
 import Card, { Logo, useWidth } from "./Card.jsx";
 import { CATEGORIES, categoryName, categoryOf, counted, placeName } from "./channels";
+import { useGuide } from "./guide";
 import { health, want } from "./health";
 import { useLogo } from "./logo";
+import Now, { Over } from "./Now.jsx";
 import Select from "./Select.jsx";
 import { count, countryName, tr } from "./words";
 
@@ -13,7 +15,7 @@ const CARD = 188;
 const UNDER = 62;
 
 /** The large picture's words and buttons, low on the left. */
-function Hero({ channel, player, sound, favourite, watch, favour }) {
+function Hero({ channel, programme, player, sound, favourite, watch, favour }) {
   const logo = useLogo(channel);
   const on = player.channel?.id === channel.id;
   const { phase, height } = player.status;
@@ -35,6 +37,12 @@ function Hero({ channel, player, sound, favourite, watch, favour }) {
         <h1>{channel.name}</h1>
       </div>
       <p>{[...channel.categories.map((k) => categoryName(categoryOf(k))), channel.country && countryName(channel.country)].filter(Boolean).join(" · ")}</p>
+      {programme && (
+        <p className="hero-now">
+          <span>{programme.title}</span>
+          <Over programme={programme} />
+        </p>
+      )}
       <p className="hero-facts">
         {quality && <span className="badge fill">{parseInt(quality, 10) >= 2160 ? "4K" : parseInt(quality, 10) >= 720 ? "HD" : "SD"}</span>}
         {quality && <span className="badge">{quality}</span>}
@@ -53,16 +61,50 @@ function Hero({ channel, player, sound, favourite, watch, favour }) {
   );
 }
 
-/** One row of cards that goes on to the side. */
-function Row({ row, card, all }) {
+/** What goes on to the side, with a button at each end that has more. `n`: how much is in it. */
+function Rail({ name, n, children }) {
   const ref = useRef(null);
-  const [ends, setEnds] = useState([true, false]);
+  const [ends, setEnds] = useState([true, true]);
   const measure = () => {
     const el = ref.current;
-    if (el) setEnds([el.scrollLeft < 8, el.scrollLeft + el.clientWidth > el.scrollWidth - 8]);
+    const next = [el.scrollLeft < 8, el.scrollLeft + el.clientWidth > el.scrollWidth - 8];
+    setEnds((old) => (old[0] === next[0] && old[1] === next[1] ? old : next));
   };
-  useLayoutEffect(measure, [row.list.length]);
-  const roll = (by) => ref.current.scrollBy({ left: by * (ref.current.clientWidth - CARD), behavior: "smooth" });
+  /** The one that is chosen stays in sight, clear of the buttons, when others come before it. */
+  const show = () => {
+    const el = ref.current;
+    const on = el.querySelector(':scope > [aria-pressed="true"]');
+    if (on) el.scrollLeft = Math.max(on.offsetLeft + on.offsetWidth + 72 - el.clientWidth, Math.min(el.scrollLeft, on.offsetLeft - 72));
+    measure();
+  };
+  useLayoutEffect(show, [n]);
+  useEffect(() => {
+    const watch = new ResizeObserver(show);
+    watch.observe(ref.current);
+    return () => watch.disconnect();
+  }, []);
+  const roll = (by) => ref.current.scrollBy({ left: by * Math.max(CARD, ref.current.clientWidth - CARD), behavior: "smooth" });
+  return (
+    <div className={`${name}-frame${ends[0] ? "" : " more-left"}${ends[1] ? "" : " more-right"}`}>
+      <div className={`${name}-line`} ref={ref} onScroll={measure}>
+        {children}
+      </div>
+      {!ends[0] && (
+        <button type="button" className="round roll left" aria-label={tr("Left")} onClick={() => roll(-1)}>
+          <CaretLeft size={16} weight="bold" />
+        </button>
+      )}
+      {!ends[1] && (
+        <button type="button" className="round roll right" aria-label={tr("Right")} onClick={() => roll(1)}>
+          <CaretRight size={16} weight="bold" />
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** One row of cards. */
+function Row({ row, card, all }) {
   return (
     <section className="row">
       <h2>
@@ -70,21 +112,9 @@ function Row({ row, card, all }) {
           {row.name} <CaretRight size={14} weight="bold" />
         </button>
       </h2>
-      <div className="row-frame">
-        <div className="row-cards" ref={ref} onScroll={measure}>
-          {row.list.map((c) => card(c, row.list))}
-        </div>
-        {!ends[0] && (
-          <button type="button" className="round roll left" aria-label={tr("Left")} onClick={() => roll(-1)}>
-            <CaretLeft size={16} weight="bold" />
-          </button>
-        )}
-        {!ends[1] && (
-          <button type="button" className="round roll right" aria-label={tr("Right")} onClick={() => roll(1)}>
-            <CaretRight size={16} weight="bold" />
-          </button>
-        )}
-      </div>
+      <Rail name="row" n={row.list.length}>
+        {row.list.map((c) => card(c, row.list))}
+      </Rail>
     </section>
   );
 }
@@ -136,7 +166,7 @@ function arrows(e) {
   best.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
 }
 
-export default function Browse({ list, countries, rows, here, shown, place, category, setCategory, query, setQuery, hero, player, prefs, sound, favour, alive, go, watch, choose }) {
+export default function Browse({ list, countries, rows, own, here, shown, place, category, setCategory, query, setQuery, hero, player, prefs, sound, favour, alive, go, watch, choose }) {
   const page = useRef(null);
   const field = useRef(null);
   const [top, setTop] = useState(0);
@@ -151,7 +181,8 @@ export default function Browse({ list, countries, rows, here, shown, place, cate
     addEventListener("keydown", arrows);
     return () => removeEventListener("keydown", arrows);
   }, []);
-  useEffect(() => void (rows && want(rows.flatMap((r) => r.list.slice(0, 9)))), [rows]);
+  useEffect(() => void (rows && want([...own, ...rows.flatMap((r) => r.list.slice(0, 9))])), [rows, own]);
+  const guide = useGuide(useMemo(() => [...new Set([hero, ...own])].filter(Boolean), [hero, own]));
 
   // The categories that there are here, in the order of the list in channels.js.
   const chips = useMemo(() => {
@@ -175,7 +206,12 @@ export default function Browse({ list, countries, rows, here, shown, place, cate
           )}
         </label>
       ) : (
-        hero && <Hero {...{ player, sound, favour }} channel={hero} favourite={favourites.has(hero.id)} watch={(c) => watch(c, rows ? rows.find((r) => r.list.includes(c))?.list : shown)} />
+        hero && (
+          <div className={rows ? "home-top" : undefined}>
+            <Hero {...{ player, sound, favour }} channel={hero} programme={guide[hero.id]} favourite={favourites.has(hero.id)} watch={(c) => watch(c, rows ? [own, ...rows.map((r) => r.list)].find((l) => l.includes(c)) : shown)} />
+            {rows && own.length > 0 && <Now list={own} guide={guide} hero={hero} watch={watch} />}
+          </div>
+        )
       )}
       <div className="under">
         {list.state === "ready" && chips.length > 0 && (
@@ -190,18 +226,18 @@ export default function Browse({ list, countries, rows, here, shown, place, cate
                 onChange={(code) => go(code ? { kind: "country", value: code } : { kind: "all" }, category)}
               />
             )}
-            <div>
-            {!rows && (
-              <button type="button" className="chip" aria-pressed={!category} onClick={() => setCategory(null)}>
-                {tr("All")}
-              </button>
-            )}
-            {chips.map((k) => (
-              <button key={k} type="button" className="chip" aria-pressed={category === k} onClick={() => setCategory(category === k ? null : k)}>
-                {categoryName(k)}
-              </button>
-            ))}
-            </div>
+            <Rail name="chips" n={chips.join() + prefs.language + !rows}>
+              {!rows && (
+                <button type="button" className="chip" aria-pressed={!category} onClick={() => setCategory(null)}>
+                  {tr("All")}
+                </button>
+              )}
+              {chips.map((k) => (
+                <button key={k} type="button" className="chip" aria-pressed={category === k} onClick={() => setCategory(category === k ? null : k)}>
+                  {categoryName(k)}
+                </button>
+              ))}
+            </Rail>
           </div>
         )}
         {rows ? (

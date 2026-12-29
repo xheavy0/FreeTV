@@ -1,10 +1,12 @@
 //! The channels: iptv-org's open database of the world's public streams, four
-//! more open lists of free television, and playlists that the user adds. Kept on
-//! the disk, so the program opens at once and offline.
+//! more open lists of free television, the line-ups of three free services, and
+//! playlists that the user adds. Kept on the disk, so the program opens at once
+//! and offline.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +24,13 @@ const LISTS: [(&str, &str); 4] = [
     ("https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8", ""),
     ("https://raw.githubusercontent.com/jnk22/kodinerds-iptv/master/iptv/clean/clean_tv.m3u", "DE"),
     ("https://www.tdtchannels.com/lists/tv.m3u8", "ES"),
+];
+/// Free services with advertisements: Pluto TV, Samsung TV Plus and the Roku Channel.
+/// Their line-ups, and what stands before and after the id of a channel in its address.
+pub const SERVICES: [(&str, &str, &str); 3] = [
+    ("https://i.mjh.nz/PlutoTV/.channels.json.gz", "https://jmp2.uk/plu-", ".m3u8"),
+    ("https://i.mjh.nz/SamsungTVPlus/.channels.json.gz", "https://jmp2.uk/stvp-", ""),
+    ("https://i.mjh.nz/Roku/.channels.json.gz", "https://jmp2.uk/rok-", ".m3u8"),
 ];
 
 /// Subscription television. Public collections also hold copies of it that somebody
@@ -179,12 +188,12 @@ fn relays<'a>(streams: impl Iterator<Item = (&'a str, &'a str)>) -> HashSet<Stri
 }
 
 /// An address to compare by: with or without TLS it is the same stream.
-fn bare(url: &str) -> String {
+pub fn bare(url: &str) -> String {
     url.split_once("://").map_or(url, |(_, rest)| rest).trim_end_matches('/').to_string()
 }
 
 /// A name to compare by: without signs, spaces and the quality at its end.
-fn plain(name: &str) -> String {
+pub fn plain(name: &str) -> String {
     let words: Vec<String> = name.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !matches!(*w, "hd" | "sd" | "uhd" | "fhd" | "4k")).map(Into::into).collect();
     words.concat()
 }
@@ -319,6 +328,35 @@ fn merge(channels: Vec<ApiChannel>, streams: Vec<ApiStream>, logos: Vec<ApiLogo>
     all
 }
 
+/// The free services have a few of these too, and do not mark them.
+fn for_adults(entry: &Entry) -> bool {
+    entry.groups.iter().any(|g| g == "sinnliche fantasien") || entry.name.to_lowercase().contains("erotic")
+}
+
+/// Adds what only the free services have. The same channel stands in the line-ups of
+/// many countries: it becomes one card, and the other countries are more sources of it.
+fn join(mut all: Vec<Channel>, services: Vec<Entry>) -> Vec<Channel> {
+    let names: HashSet<String> = all.iter().flat_map(|c| std::iter::once(&c.name).chain(&c.also)).map(|n| plain(n)).collect();
+    let streams: HashSet<String> = all.iter().flat_map(|c| &c.sources).map(|s| bare(&s.url)).collect();
+    let mut places: HashMap<String, usize> = HashMap::new();
+    for entry in services {
+        let name = plain(&entry.name);
+        if name.is_empty() || names.contains(&name) || streams.contains(&bare(&entry.source.url)) || for_adults(&entry) {
+            continue;
+        }
+        let at = *places.entry(name.clone()).or_insert_with(|| {
+            let categories = entry.groups.iter().find_map(|g| genre(g)).map(Into::into).into_iter().collect();
+            all.push(Channel { id: key("service", &name), name: entry.name, country: entry.country, categories, also: Vec::new(), logo: entry.logo, sources: Vec::new() });
+            all.len() - 1
+        });
+        if all[at].sources.iter().all(|s| s.url != entry.source.url) {
+            all[at].sources.push(entry.source);
+        }
+    }
+    all.sort_by_cached_key(|c| (c.name.to_lowercase(), c.id.clone()));
+    all
+}
+
 async fn table<T: serde::de::DeserializeOwned>(http: &reqwest::Client, name: &str) -> Result<Vec<T>, String> {
     let answer = http.get(format!("{API}/{name}.json")).timeout(Duration::from_secs(90)).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?;
     let bytes = answer.bytes().await.map_err(|e| e.to_string())?;
@@ -385,6 +423,30 @@ fn category(group: &str) -> Option<&'static str> {
     })
 }
 
+/// What a genre of the free services is. Each country writes them in its own language.
+fn genre(group: &str) -> Option<&'static str> {
+    #[rustfmt::skip]
+    const WORDS: [(&str, &[&str]); 16] = [
+        ("sports", &["sport", "deporte", "football", "soccer", "golf", "hockey", "baseball", "basketball", "rugby", "boxing", "wrestling", "surfing", "fishing"]),
+        ("weather", &["weather"]),
+        ("news", &["news", "nachrichten", "noticias", "notícias", "actualité", "politics", "시사"]),
+        ("animation", &["anime", "animat", "animaz", "animés"]),
+        ("kids", &["kids", "kinder", "infantil", "niños", "bambini", "jeunesse", "barn", "børn", "nickelodeon"]),
+        ("music", &["music", "musik", "musique", "música", "muziek", "concert"]),
+        ("documentary", &["documenta", "dokument", "doku", "다큐", "curiosi", "history", "historie", "geschichte", "science +", "nature", "animals"]),
+        ("comedy", &["comed", "comédie", "komed", "komöd", "sitcom"]),
+        ("cooking", &["cooking", "food"]),
+        ("travel", &["travel"]),
+        ("shop", &["shopping", "쇼핑", "auction"]),
+        ("movies", &["movie", "film", "cine", "cinéma", "película"]),
+        ("series", &["series", "séries", "serie", "drama", "novela", "soap", "krimi", "crime", "crimen", "policia"]),
+        ("lifestyle", &["lifestyle", "livsstil", "estilo de vida", "home improvement"]),
+        ("science", &["science"]),
+        ("entertainment", &["entertain", "entreten", "divertissement", "intratten", "underhold", "underhåll", "viihde", "variety", "reality", "réalité", "talk", "game show", "action", "adventure", "romance", "horror", "fantasy", "western", "sci-fi"]),
+    ];
+    WORDS.into_iter().find(|(_, words)| words.iter().any(|w| group.contains(w))).map(|(k, _)| k)
+}
+
 /// One of the open lists. The channels do not wait in vain for one that is not there.
 async fn listed(http: &reqwest::Client, url: &str) -> Vec<Entry> {
     let get = async { http.get(url).timeout(Duration::from_secs(30)).send().await?.error_for_status()?.text().await };
@@ -398,6 +460,18 @@ async fn listed(http: &reqwest::Client, url: &str) -> Vec<Entry> {
     }
 }
 
+/// The line-up of a free service, in the same way: country, id and channel.
+pub async fn fetch_line_up(http: &reqwest::Client, url: &str) -> Vec<(String, String, Item)> {
+    let get = async { http.get(url).timeout(Duration::from_secs(45)).send().await?.error_for_status()?.bytes().await };
+    match get.await {
+        Ok(packed) => line_up(&packed),
+        Err(e) => {
+            eprintln!("A line-up of channels did not load: {e}");
+            Vec::new()
+        }
+    }
+}
+
 pub fn kept(folder: &Path) -> Option<Catalogue> {
     serde_json::from_slice(&std::fs::read(folder.join(FILE)).ok()?).ok()
 }
@@ -405,9 +479,11 @@ pub fn kept(folder: &Path) -> Option<Catalogue> {
 pub async fn fetch(http: &reqwest::Client, folder: &Path) -> Result<Catalogue, String> {
     let (channels, streams, logos, blocked) = tokio::try_join!(table(http, "channels"), table(http, "streams"), table(http, "logos"), table(http, "blocklist"))?;
     let (a, b, c, d) = tokio::join!(listed(http, LISTS[0].0), listed(http, LISTS[1].0), listed(http, LISTS[2].0), listed(http, LISTS[3].0));
+    let (pluto, samsung, roku) = tokio::join!(fetch_line_up(http, SERVICES[0].0), fetch_line_up(http, SERVICES[1].0), fetch_line_up(http, SERVICES[2].0));
+    let services = [pluto, samsung, roku].into_iter().zip(SERVICES).flat_map(|(all, (_, before, after))| service(all, before, after)).collect();
     let mut lists: Vec<_> = [a, b, c, d].into_iter().zip(LISTS).map(|(entries, (_, home))| (entries, home)).collect();
     lists.push((entries(MORE), ""));
-    let made = Catalogue { fetched: now(), channels: merge(channels, streams, logos, blocked, lists) };
+    let made = Catalogue { fetched: now(), channels: join(merge(channels, streams, logos, blocked, lists), services) };
     if made.channels.is_empty() {
         return Err("The list of channels is empty".into());
     }
@@ -475,6 +551,67 @@ fn famelack(text: &str) -> Vec<Entry> {
         source: Source { url, quality: None, feed: None, agent: None, referrer: None, geo: item.geo },
     };
     items.iter().flat_map(|i| i.sources.streams.iter().filter(|u| is_stream(u)).map(|u| entry(i, u.clone()))).collect()
+}
+
+/// A channel of a free service.
+#[derive(Deserialize)]
+pub struct Item {
+    pub name: String,
+    logo: Option<String>,
+    group: Option<String>,
+    #[serde(default)]
+    groups: Vec<String>,
+    license_url: Option<String>,
+    /// When each programme begins, in seconds since 1970, and its title.
+    #[serde(default)]
+    pub programs: Vec<(u64, String)>,
+}
+
+/// The form of the free services: what each country has, by the id of the channel. Those
+/// that need a licence to be decrypted are left out, libVLC cannot play them.
+fn line_up(packed: &[u8]) -> Vec<(String, String, Item)> {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct LineUp {
+        regions: BTreeMap<String, LineUp>,
+        channels: BTreeMap<String, Item>,
+    }
+    // Far more than any of them has, so that a broken one cannot fill the memory.
+    let mut text = Vec::new();
+    if let Err(e) = flate2::read::GzDecoder::new(packed).take(256 << 20).read_to_end(&mut text) {
+        eprintln!("A line-up of channels cannot be unpacked: {e}");
+        return Vec::new();
+    }
+    let all: LineUp = serde_json::from_slice(&text).unwrap_or_else(|e| {
+        eprintln!("A line-up of channels cannot be read: {e}");
+        LineUp::default()
+    });
+    // Roku has one country. A channel of many is of the first of these.
+    let mut regions: Vec<(String, LineUp)> = all.regions.into_iter().collect();
+    regions.push(("us".into(), LineUp { regions: BTreeMap::new(), channels: all.channels }));
+    regions.sort_by_key(|(code, _)| match code.as_str() {
+        "us" => 0,
+        "gb" => 1,
+        _ => 2,
+    });
+    let mut found = Vec::new();
+    for (code, region) in regions {
+        let country = if code == "gb" { "UK".into() } else { code.to_uppercase() };
+        found.extend(region.channels.into_iter().filter(|(_, i)| i.license_url.is_none()).map(|(id, item)| (country.clone(), id, item)));
+    }
+    found
+}
+
+fn service(all: Vec<(String, String, Item)>, before: &str, after: &str) -> Vec<Entry> {
+    let entry = |(country, id, item): (String, String, Item)| Entry {
+        name: item.name.trim().to_string(),
+        tvg: None,
+        country,
+        groups: item.group.into_iter().chain(item.groups).map(|g| g.trim().to_lowercase()).collect(),
+        logo: item.logo.filter(|l| l.starts_with("http")),
+        source: Source { url: format!("{before}{id}{after}"), quality: None, feed: None, agent: None, referrer: None, geo: false },
+    };
+    all.into_iter().map(entry).collect()
 }
 
 fn entries(text: &str) -> Vec<Entry> {
@@ -625,6 +762,28 @@ mod tests {
         assert!(all[0].source.geo);
         assert_eq!(place(&all[0], ""), ("One".to_string(), "UK".to_string()));
         assert!(entries(MORE).iter().all(|e| e.source.url.starts_with("https://") && e.country.len() == 2));
+    }
+
+    #[test]
+    fn a_free_service_adds_what_is_not_there() {
+        let pack = |text: &str| {
+            let mut gz = flate2::read::GzEncoder::new(text.as_bytes(), flate2::Compression::fast());
+            let mut all = Vec::new();
+            gz.read_to_end(&mut all).unwrap();
+            all
+        };
+        let text = r#"{"regions":{"at":{"name":"Austria","channels":{"a1":{"name":"Fresh","group":"Komödien"},"a2":{"name":"There HD","group":"News"}}},
+            "gb":{"channels":{"g1":{"name":"FRESH","logo":"https://l/1.png","group":"Comedy","programs":[[1,"x"]]},"g2":{"name":"Locked","license_url":"https://k"},"g3":{"name":"Some Erotica","group":"Movies"}}}},"headers":{}}"#;
+        let there = merge(vec![], read(r#"[{"channel":null,"title":"There","url":"https://a/1.m3u8"}]"#), vec![], vec![], vec![]);
+        let all = join(there, service(line_up(&pack(text)), "https://s/", ".m3u8"));
+        assert_eq!(all.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["FRESH", "There"]);
+        assert_eq!((all[0].country.as_str(), all[0].categories.join(","), all[0].logo.as_deref()), ("UK", "comedy".into(), Some("https://l/1.png")));
+        assert_eq!(all[0].sources.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(), ["https://s/g1.m3u8", "https://s/a1.m3u8"]);
+        assert_eq!(all[1].sources.len(), 1);
+        // One country, and more than one genre.
+        let roku = service(line_up(&pack(r#"{"channels":{"r":{"name":"One","groups":["Other","Golf"]}}}"#)), "https://r/", "");
+        assert_eq!((roku[0].country.as_str(), roku[0].groups.iter().find_map(|g| genre(g))), ("US", Some("sports")));
+        assert!(line_up(b"no archive").is_empty());
     }
 
     #[test]

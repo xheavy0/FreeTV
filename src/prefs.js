@@ -11,6 +11,8 @@ const first = () => ({
   hide: true,
   volume: 80,
   shape: "fit",
+  // The letter of a disk, "off", or "" for the usual one (src-tauri/src/disks.rs).
+  rewind: "",
   favourites: [],
   recent: [],
   playlists: [],

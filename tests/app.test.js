@@ -4,7 +4,8 @@ import { describe, expect, it, vi } from "vitest";
 
 vi.stubGlobal("document", { documentElement: {} });
 vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
-const { CATEGORIES, homeRows, inCategory, initials, inOrder, inPlace, search } = await import("../src/channels.js");
+const { CATEGORIES, homeRows, inCategory, initials, inOrder, inPlace, ownChannels, search } = await import("../src/channels.js");
+const { over } = await import("../src/guide.js");
 const { look } = await import("../src/logo.js");
 const ka = JSON.parse(readFileSync("src/ka.json", "utf8"));
 
@@ -50,6 +51,15 @@ describe("the channels", () => {
   it("fill the rows of the home page, without empty ones and silent ones", () => {
     const rows = homeRows(all, byId, { recent: ["gone", "x"], favourites: [], country: "GE" }, (c) => c.id !== "g");
     expect(rows.map((r) => r.list.map((c) => c.id))).toEqual([["x"], ["x"]]);
+  });
+  it("of the user stand beside the picture: favourites, then watched, then the country's", () => {
+    const ids = (prefs, lives = () => true, n) => ownChannels(all, byId, { recent: [], favourites: [], country: "GE", ...prefs }, lives, n).map((c) => c.id);
+    expect(ids({ favourites: ["w"], recent: ["x", "w", "gone"] })).toEqual(["w", "x", "g"]);
+    expect(ids({ favourites: ["w"], recent: ["x"] }, (c) => c.id !== "w", 1)).toEqual(["x"]);
+  });
+  it("show how much of a programme is over", () => {
+    expect(over({ from: 100, to: 200 }, 150000)).toBe(0.5);
+    expect(over({ from: 100, to: 0 }, 150000)).toBe(null);
   });
   it("have letters where they have no logo", () => {
     expect(initials("Al Jazeera")).toBe("AJ");

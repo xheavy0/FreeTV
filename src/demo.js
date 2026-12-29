@@ -17,6 +17,12 @@ export async function invoke(name, args) {
     case "check":
       await new Promise((f) => setTimeout(f, 300 + Math.random() * 900));
       return args.source.url.length % 5 ? "live" : "down";
+    case "guide": {
+      const now = Math.floor(Date.now() / 1000);
+      return Object.fromEntries(args.wishes.filter((w, i) => i % 3 !== 1).map((w, i) => [w.id, { from: now - 600 * (i + 1), to: now + 2400, title: "A programme with a name" }]));
+    }
+    case "disks":
+      return [{ letter: "C", free: 70e9, own: true }, { letter: "D", free: 812e9, own: false }];
     case "playlist":
       throw new Error("no program");
     case "play":

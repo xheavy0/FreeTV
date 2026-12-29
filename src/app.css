@@ -402,6 +402,142 @@
   margin-top: 18px;
 }
 
+.hero .hero-now {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 100%;
+  margin-top: 2px;
+  font-weight: 600;
+}
+.hero-now > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hero-now .over {
+  flex: none;
+  width: 90px;
+}
+
+/* ── What is on now, beside the large picture ── */
+.home-top {
+  --high: max(340px, calc(100vh - 366px));
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 336px;
+  align-items: end;
+  gap: 24px;
+  padding-right: 40px;
+}
+.home-top .hero {
+  min-height: var(--high);
+  padding-right: 0;
+}
+.now {
+  display: flex;
+  flex-direction: column;
+  height: min(calc(var(--high) - 78px), 470px);
+  margin-bottom: 26px;
+  overflow: hidden;
+  border-radius: var(--radius-pane);
+}
+.now h2 {
+  flex: none;
+  padding: 14px 18px 6px;
+  font-size: var(--text-title);
+  font-weight: 650;
+}
+.now > div {
+  flex: 1;
+  min-height: 0;
+  padding: 0 8px 14px;
+  overflow: hidden auto;
+  scrollbar-width: none;
+  mask-image: linear-gradient(to top, transparent, #000 26px);
+}
+.now-line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 52px;
+  padding: 6px 10px;
+  border-radius: var(--radius-card);
+  text-align: left;
+  transition: background-color 140ms ease;
+}
+.now-line:hover {
+  background: var(--active);
+}
+.now-line[aria-current] {
+  background: var(--hover);
+}
+.now-logo {
+  position: relative;
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 60px;
+  height: 36px;
+  overflow: hidden;
+  border-radius: var(--radius-control);
+  background: var(--ground);
+  box-shadow: inset 0 0 0 1px var(--line);
+  font-size: var(--text-small);
+}
+.now-logo img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding: 5px;
+  object-fit: contain;
+}
+.now-words {
+  display: block;
+  flex: 1;
+  min-width: 0;
+}
+.now-words > span,
+.now-words > small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.now-words > span {
+  font-size: var(--text-control);
+  font-weight: 600;
+}
+.now-words > small {
+  color: var(--faint);
+  font-size: var(--text-tiny);
+}
+.over {
+  display: block;
+  height: 3px;
+  overflow: hidden;
+  border-radius: var(--radius-full);
+  background: var(--strong);
+}
+.over > i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--live);
+}
+.now-words .over {
+  margin-top: 4px;
+}
+@media (max-width: 1120px) {
+  .home-top {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .now {
+    display: none;
+  }
+}
+
 /* The filters, over the cards. They stay on top while the cards go by under them. */
 .chips {
   --ground: rgb(9 9 10 / calc(var(--down) * 0.97));
@@ -422,15 +558,40 @@
 .chips > .select:hover {
   background: color-mix(in srgb, var(--interaction) 34%, #26272b);
 }
-.chips > div:not(.glass) {
-  display: flex;
+.chips-frame {
+  --left: 0px;
+  --right: 0px;
+  position: relative;
   flex: 1;
   min-width: 0;
+  margin-right: 40px;
+}
+.chips-frame.more-left {
+  --left: 72px;
+}
+.chips-frame.more-right {
+  --right: 72px;
+}
+.chips-line {
+  display: flex;
   gap: 8px;
-  padding: 6px 70px 10px 0;
+  padding: 6px 0 10px;
   overflow-x: auto;
   scrollbar-width: none;
-  mask-image: linear-gradient(to right, #000 calc(100% - 80px), transparent);
+  /* Nothing shows through under the buttons at the ends. */
+  mask-image: linear-gradient(to right, transparent calc(var(--left) * 0.55), #000 var(--left), #000 calc(100% - var(--right)), transparent calc(100% - var(--right) * 0.55));
+}
+.chips-frame .roll {
+  top: 6px;
+  width: 34px;
+  height: 34px;
+  opacity: 1;
+}
+.chips-frame .roll.left {
+  left: 0;
+}
+.chips-frame .roll.right {
+  right: 0;
 }
 .chip {
   position: relative;
@@ -483,7 +644,7 @@
 .row-frame {
   position: relative;
 }
-.row-cards {
+.row-line {
   display: flex;
   gap: 16px;
   margin: -4px 0 0 -4px;
@@ -491,7 +652,7 @@
   overflow-x: auto;
   scrollbar-width: none;
 }
-.row-cards .card {
+.row-line .card {
   flex: none;
   width: 204px;
 }

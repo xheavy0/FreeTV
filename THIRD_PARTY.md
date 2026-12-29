@@ -9,4 +9,4 @@
 
 libVLC is not changed. The program loads it from the folder `vlc` beside it, so it can be replaced by another build of the same version. "VLC" is a trademark of the VideoLAN organisation; this program is not made or endorsed by it.
 
-The channel lists are loaded when the program runs and are not part of it: iptv-org (public domain), Free-TV/IPTV, Famelack (MIT), kodinerds-iptv, TDTChannels. The names and logos of the channels belong to their broadcasters.
+The channel lists are loaded when the program runs and are not part of it: iptv-org (public domain), Free-TV/IPTV, Famelack (MIT), kodinerds-iptv, TDTChannels, and the line-ups of Pluto TV, Samsung TV Plus and the Roku Channel from i.mjh.nz. The names and logos of the channels belong to their broadcasters.

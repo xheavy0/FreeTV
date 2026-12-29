@@ -50,6 +50,8 @@ pub enum Order {
     Seek(u64),
     /// To what is on the air now.
     Live,
+    /// Opens the same source once more: it is kept somewhere else from now on.
+    Again,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize)]
@@ -274,6 +276,12 @@ impl Player {
                 now.air = None;
                 self.jump(part);
             }
+            Order::Again => {
+                let Some(now) = &mut self.now else { return };
+                now.left = now.sources.len() - 1;
+                let at = self.status.source;
+                self.start(at);
+            }
             Order::Seek(_) | Order::Live => {}
         }
     }
@@ -444,7 +452,8 @@ mod tests {
         assert_ne!(hwnd, 0);
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let keep = std::env::temp_dir().join(format!("freetv-test-{}", std::process::id()));
-        let shift = Arc::new(Shift::new(crate::http().unwrap(), runtime.handle().clone(), keep.clone()).unwrap());
+        let shift = Arc::new(Shift::new(crate::http().unwrap(), runtime.handle().clone()).unwrap());
+        shift.keep(Some(keep.clone())).unwrap();
         let orders = start(folder, hwnd, shift.clone(), move |s| said.send(s.clone()).unwrap_or_default(), move |v| ready.send(v).unwrap());
         assert!(version.recv_timeout(Duration::from_secs(30)).unwrap().unwrap().starts_with("3.0"));
         let began = Instant::now();
