@@ -1,0 +1,202 @@
+/* ThreadCode's design system (its src/design.css), dark, because everything here
+   lies on a picture. A colour, a corner or a size is written once, here.
+   The hover is Threadbot's: one tint of one colour for whatever answers the
+   mouse, which eases in over 140 ms (Settings › Hover colour). */
+@font-face {
+  font-family: "Noto Sans Georgian";
+  src: url("/NotoSansGeorgian.ttf") format("truetype");
+  font-weight: 100 900;
+  font-display: swap;
+}
+:root {
+  color-scheme: dark;
+
+  --bg: #0b0b0c;
+  --fg: #f1f1f2;
+  --muted: #dfdfdfb8;
+  --faint: #ffffff7f;
+  --line: #ffffff1c;
+  --strong: #ffffff2e;
+  --contrast: #141414;
+  --good: #5cb85c;
+  --bad: #f0776b;
+  --live: #ff453a;
+
+  --interaction: #969696;
+  --hover: color-mix(in srgb, var(--interaction) 22%, transparent);
+  --active: color-mix(in srgb, var(--interaction) 34%, transparent);
+
+  /* What floats on the picture, and a button on it. */
+  --glass: linear-gradient(180deg, rgb(24 26 30 / 0.66), rgb(20 21 24 / 0.74) 30%, rgb(15 15 17 / 0.88));
+  /* A menu is read on a moving picture, which no blur can reach. */
+  --glass-thick: linear-gradient(180deg, rgb(28 30 34 / 0.93), rgb(20 21 23 / 0.96));
+  --veil: rgb(38 39 43 / 0.72);
+  --shadow-text: 0 1px 12px rgb(0 0 0 / 0.55);
+  --shadow-float: 0 8px 24px #00000059;
+  --shadow-window: 0 24px 64px #000000a0;
+
+  --radius-mark: 4px;
+  --radius-small: 6px;
+  --radius-control: 8px;
+  --radius-card: 14px;
+  --radius-pane: 22px;
+  --radius-full: 999px;
+
+  --text-badge: 10px;
+  --text-tiny: 11px;
+  --text-small: 12px;
+  --text-control: 13px;
+  --text-body: 14px;
+  --text-title: 15px;
+  --text-head: 20px;
+  --text-hero: 40px;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "Noto Sans Georgian", sans-serif;
+
+  --tf-ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --topbar: 32px;
+  --side: 238px;
+}
+* {
+  box-sizing: border-box;
+}
+/* See-through down to the video (src-tauri/src/surface.rs). */
+html,
+body {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: transparent;
+}
+body {
+  font: 400 var(--text-body) / 1.45 var(--sans);
+  color: var(--fg);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+button,
+input {
+  font: inherit;
+  color: inherit;
+}
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+button svg {
+  flex: none;
+}
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+::selection {
+  background: color-mix(in srgb, var(--interaction) 48%, transparent);
+}
+:focus-visible {
+  outline: 2px solid var(--interaction);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  :where(button, input, .pref, .card, .card-face, .card-face *) {
+    transition:
+      background-color 140ms ease,
+      border-color 140ms ease,
+      color 140ms ease,
+      opacity 140ms ease;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    transition-duration: 1ms !important;
+  }
+}
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 8px;
+  background: #ffffff38 padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: #ffffff60;
+}
+
+/* The look of the pane on the left. Every window, menu and list has it. */
+.glass {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pane);
+  background: var(--glass);
+  backdrop-filter: blur(28px) saturate(1.4);
+  box-shadow: var(--shadow-float);
+}
+
+/* Threadbot's label. */
+.rail-tip {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  overflow: visible;
+  color: var(--fg);
+  max-width: min(320px, calc(100vw - 16px));
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--glass-thick);
+  box-shadow: var(--shadow-float);
+  font-size: var(--text-small);
+  line-height: 16px;
+  pointer-events: none;
+  animation: fade-in 120ms ease-out;
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes window-in {
+  from {
+    opacity: 0;
+    scale: 0.97;
+  }
+}
+@keyframes unfold-up {
+  from {
+    opacity: 0;
+    clip-path: inset(35% -32px -32px round 22px);
+  }
+  to {
+    clip-path: inset(-32px round 22px);
+  }
+}
+@keyframes rise {
+  from {
+    opacity: 0;
+    translate: 0 10px;
+  }
+}
+@keyframes turn {
+  to {
+    rotate: 1turn;
+  }
+}
+.turn {
+  animation: turn 0.9s linear infinite;
+}

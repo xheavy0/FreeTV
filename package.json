@@ -1,0 +1,27 @@
+{
+  "name": "freetv",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "vlc": "node scripts/vlc.mjs",
+    "desktop": "node scripts/vlc.mjs && tauri dev",
+    "package": "node scripts/vlc.mjs && node scripts/package.mjs",
+    "test": "vitest run && cargo test --manifest-path src-tauri/Cargo.toml"
+  },
+  "dependencies": {
+    "@phosphor-icons/react": "^2.1.10",
+    "@tauri-apps/api": "^2",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "@vitejs/plugin-react": "^4.7.0",
+    "vite": "^6.4.5",
+    "vitest": "^4.1.12"
+  }
+}

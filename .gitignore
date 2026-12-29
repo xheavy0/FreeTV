@@ -1,0 +1,10 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+# Fetched by `npm run vlc`.
+src-tauri/vlc/
+# A list for the look in a browser, see src/demo.js.
+dev/
+# Settings of the editor's own tools.
+.claude/

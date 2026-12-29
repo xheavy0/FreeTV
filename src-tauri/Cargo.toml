@@ -1,0 +1,29 @@
+[package]
+name = "freetv"
+version = "0.1.0"
+edition = "2024"
+description = "Free TV: free live TV channels of the world, played by libVLC"
+license = "MIT"
+repository = "https://github.com/xheavy0/FreeTV"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "gzip", "rustls-tls"] }
+tokio = { version = "1", features = ["sync", "time", "fs", "macros", "rt", "rt-multi-thread", "net", "io-util"] }
+sha2 = "0.10"
+libloading = "0.8"
+url = "2"
+percent-encoding = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+
+# Without LTO: it took minutes and the program's own code is small beside libVLC.
+[profile.release]
+strip = true

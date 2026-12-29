@@ -1,0 +1,583 @@
+//! Rewinding live television. The program takes the stream itself, keeps it in
+//! files for a while, and libVLC plays it from a small server on this computer,
+//! which can begin at any part that was kept. A pause works the same way: the
+//! stream goes on into the files while the picture stands.
+//!
+//! It works where the stream is MPEG-TS, alone or as HLS: such parts can be put
+//! one after another. Everything else (sound in a playlist of its own, MP4 parts,
+//! encrypted parts, DASH) libVLC opens itself, without rewinding.
+
+use crate::catalogue::Source;
+use crate::health::agent;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
+
+/// As much as is kept. The oldest goes first.
+const LONGEST: u64 = 2 * 3600 * 1000;
+const LARGEST: u64 = 4 << 30;
+/// A live stream begins so many parts before its newest, as every player does.
+const BEHIND: usize = 3;
+/// A stream that brings nothing new for so long is over.
+const SILENT: Duration = Duration::from_secs(30);
+const PACKET: usize = 188;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stage {
+    /// Its server was asked and has not answered yet.
+    Asking,
+    /// There is something to play from the files.
+    Ready,
+    /// libVLC has to open it itself.
+    Direct,
+    /// It does not answer, or it answers with something else than a stream.
+    Dead,
+}
+
+/// Times are milliseconds since the recording began.
+struct Part {
+    start: u64,
+    length: u64,
+    bytes: u64,
+    file: PathBuf,
+}
+
+struct Kept {
+    stage: Stage,
+    parts: VecDeque<Part>,
+    /// The number of `parts[0]`: older ones are gone.
+    first: usize,
+    bytes: u64,
+}
+
+pub struct Session {
+    id: u64,
+    folder: PathBuf,
+    kept: Mutex<Kept>,
+    changed: Notify,
+    /// Its server said something.
+    answered: AtomicBool,
+    /// Nothing more will come.
+    over: AtomicBool,
+    task: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl Session {
+    pub fn stage(&self) -> Stage {
+        self.kept.lock().unwrap().stage
+    }
+    fn set(&self, stage: Stage) {
+        self.kept.lock().unwrap().stage = stage;
+    }
+    pub fn has_answered(&self) -> bool {
+        self.answered.load(Ordering::Relaxed)
+    }
+    pub fn is_over(&self) -> bool {
+        self.over.load(Ordering::Relaxed)
+    }
+
+    /// From when to when it can be played.
+    pub fn span(&self) -> (u64, u64) {
+        let kept = self.kept.lock().unwrap();
+        (kept.parts.front().map_or(0, |p| p.start), kept.parts.back().map_or(0, |p| p.start + p.length))
+    }
+
+    /// The part to go to from `now` for the time `to`, with its beginning. A part is
+    /// played from its start, so a small step must at least reach the next one.
+    pub fn part_at(&self, now: u64, to: u64) -> Option<(usize, u64)> {
+        let kept = self.kept.lock().unwrap();
+        let near = |p: &Part| p.start.abs_diff(to);
+        let mut at = (0..kept.parts.len()).min_by_key(|&i| near(&kept.parts[i]))?;
+        let here = kept.parts.iter().rposition(|p| p.start <= now).unwrap_or(0);
+        if to > now && at <= here {
+            at = (here + 1).min(kept.parts.len() - 1);
+        } else if to < now && at >= here {
+            // The part that plays may have just begun; then "back" means the one before.
+            at = if now.saturating_sub(kept.parts[here].start) > 3000 { here } else { here.saturating_sub(1) };
+        }
+        Some((kept.first + at, kept.parts[at].start))
+    }
+
+    /// The part at which live television is, when the clock says it is at `air`.
+    pub fn live(&self, air: u64) -> Option<(usize, u64)> {
+        let kept = self.kept.lock().unwrap();
+        let last = kept.parts.len().checked_sub(1)?;
+        // One whole part stays ahead, or the picture would stop at once.
+        let by_clock = kept.parts.iter().rposition(|p| p.start <= air).unwrap_or(0).min(last.saturating_sub(1));
+        let at = by_clock.max(last.saturating_sub(BEHIND - 1));
+        Some((kept.first + at, kept.parts[at].start))
+    }
+
+    async fn add(&self, bytes: Vec<u8>, length: u64) -> std::io::Result<()> {
+        static NUMBER: AtomicU64 = AtomicU64::new(0);
+        let file = self.folder.join(format!("{}.ts", NUMBER.fetch_add(1, Ordering::Relaxed)));
+        tokio::fs::write(&file, &bytes).await?;
+        let gone = {
+            let mut kept = self.kept.lock().unwrap();
+            let start = kept.parts.back().map_or(0, |p| p.start + p.length);
+            kept.bytes += bytes.len() as u64;
+            kept.parts.push_back(Part { start, length, bytes: bytes.len() as u64, file });
+            kept.stage = Stage::Ready;
+            let mut gone = Vec::new();
+            while kept.parts.len() > BEHIND && (kept.bytes > LARGEST || start + length - kept.parts[0].start > LONGEST) {
+                let old = kept.parts.pop_front().unwrap();
+                kept.first += 1;
+                kept.bytes -= old.bytes;
+                gone.push(old.file);
+            }
+            gone
+        };
+        self.changed.notify_waiters();
+        for file in gone {
+            let _ = tokio::fs::remove_file(file).await;
+        }
+        Ok(())
+    }
+
+    /// The file of a part. For one that is gone, the oldest that is left.
+    fn file(&self, number: usize) -> Option<(usize, PathBuf)> {
+        let kept = self.kept.lock().unwrap();
+        let number = number.max(kept.first);
+        kept.parts.get(number - kept.first).map(|p| (number, p.file.clone()))
+    }
+
+    pub fn close(&self) {
+        if let Some(task) = self.task.lock().unwrap().take() {
+            task.abort();
+        }
+        self.over.store(true, Ordering::Relaxed);
+        self.changed.notify_waiters();
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.close();
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+pub struct Shift {
+    http: reqwest::Client,
+    runtime: tokio::runtime::Handle,
+    folder: PathBuf,
+    port: u16,
+    /// In every address: another program of this computer cannot guess it.
+    secret: String,
+    now: Arc<Mutex<Option<Arc<Session>>>>,
+    count: AtomicU64,
+}
+
+impl Shift {
+    pub fn new(http: reqwest::Client, runtime: tokio::runtime::Handle, folder: PathBuf) -> std::io::Result<Self> {
+        // What an earlier run left, if it was ended the hard way.
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder)?;
+        let secret = {
+            use std::hash::{BuildHasher, Hasher};
+            // The standard library's own random keys, 128 bits of them.
+            let part = || std::collections::hash_map::RandomState::new().build_hasher().finish();
+            format!("{:016x}{:016x}", part(), part())
+        };
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let now: Arc<Mutex<Option<Arc<Session>>>> = Arc::default();
+        let (serve_now, serve_secret) = (now.clone(), secret.clone());
+        runtime.spawn(async move {
+            let Ok(listener) = TcpListener::from_std(listener) else { return };
+            loop {
+                let Ok((stream, _)) = listener.accept().await else { continue };
+                let (now, secret) = (serve_now.clone(), serve_secret.clone());
+                tokio::spawn(async move {
+                    let _ = serve(stream, &now, &secret).await;
+                });
+            }
+        });
+        Ok(Self { http, runtime, folder, port, secret, now, count: AtomicU64::new(1) })
+    }
+
+    /// Begins to take a stream. What was taken before is thrown away.
+    pub fn open(&self, source: &Source) -> Arc<Session> {
+        let id = self.count.fetch_add(1, Ordering::Relaxed);
+        let session = Arc::new(Session {
+            id,
+            folder: self.folder.join(id.to_string()),
+            kept: Mutex::new(Kept { stage: Stage::Asking, parts: VecDeque::new(), first: 0, bytes: 0 }),
+            changed: Notify::new(),
+            answered: AtomicBool::new(false),
+            over: AtomicBool::new(false),
+            task: Mutex::default(),
+        });
+        self.put(Some(session.clone()));
+        if !source.url.starts_with("http") || std::fs::create_dir_all(&session.folder).is_err() {
+            session.set(Stage::Direct);
+            return session;
+        }
+        // It holds the session, until it ends or `close` ends it.
+        let (http, source, taken) = (self.http.clone(), source.clone(), session.clone());
+        let task = self.runtime.spawn(async move {
+            let end = take(&http, &source, &taken).await;
+            if taken.stage() == Stage::Asking {
+                taken.set(end);
+            }
+            taken.over.store(true, Ordering::Relaxed);
+            taken.changed.notify_waiters();
+        });
+        *session.task.lock().unwrap() = Some(task.abort_handle());
+        session
+    }
+
+    pub fn close(&self) {
+        self.put(None);
+    }
+    fn put(&self, session: Option<Arc<Session>>) {
+        let old = std::mem::replace(&mut *self.now.lock().unwrap(), session);
+        if let Some(old) = old {
+            old.close();
+        }
+    }
+
+    pub fn address(&self, session: &Session, part: usize) -> String {
+        format!("http://127.0.0.1:{}/{}/{}/{part}.ts", self.port, self.secret, session.id)
+    }
+
+    /// Throws away everything that is kept. For the end of the program.
+    pub fn clean(&self) {
+        self.close();
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// Answers libVLC: from the part that it asks for, on and on, as new ones come.
+async fn serve(mut stream: TcpStream, now: &Mutex<Option<Arc<Session>>>, secret: &str) -> std::io::Result<()> {
+    let mut head = Vec::new();
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let mut part = [0; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut part)).await??;
+        if n == 0 || head.len() > 16 * 1024 {
+            return Ok(());
+        }
+        head.extend_from_slice(&part[..n]);
+    }
+    let head = String::from_utf8_lossy(&head);
+    let mut path = head.strip_prefix("GET /").and_then(|r| r.split(' ').next()).unwrap_or_default().trim_end_matches(".ts").split('/');
+    let (word, id, number) = (path.next(), path.next().and_then(|i| i.parse::<u64>().ok()), path.next().and_then(|i| i.parse::<usize>().ok()));
+    let session = now.lock().unwrap().clone().filter(|s| word == Some(secret) && Some(s.id) == id);
+    let (Some(session), Some(mut number)) = (session, number) else {
+        return stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+    };
+    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").await?;
+    loop {
+        // Before the look at the list, or a part that comes in between would be missed.
+        let changed = session.changed.notified();
+        if let Some((at, file)) = session.file(number) {
+            // It can be thrown away just now, after a long pause.
+            if let Ok(bytes) = tokio::fs::read(file).await {
+                stream.write_all(&bytes).await?;
+            }
+            number = at + 1;
+        } else if session.is_over() {
+            return Ok(());
+        } else {
+            let _ = tokio::time::timeout(Duration::from_secs(1), changed).await;
+        }
+    }
+}
+
+async fn ask(http: &reqwest::Client, url: &str, source: &Source) -> Result<reqwest::Response, Stage> {
+    let mut ask = http.get(url).header("User-Agent", agent(source));
+    if let Some(from) = &source.referrer {
+        ask = ask.header("Referer", from);
+    }
+    // Longer than the player waits when it has another source to go to.
+    match tokio::time::timeout(Duration::from_secs(20), ask.send()).await {
+        Ok(Ok(answer)) if answer.status().is_success() => Ok(answer),
+        _ => Err(Stage::Dead),
+    }
+}
+
+/// All of a small answer: a playlist, or one part.
+async fn whole(http: &reqwest::Client, url: &str, source: &Source, patience: Duration) -> Option<(Vec<u8>, url::Url)> {
+    let get = async {
+        let answer = ask(http, url, source).await.ok()?;
+        let at = answer.url().clone();
+        Some((answer.bytes().await.ok()?.to_vec(), at))
+    };
+    tokio::time::timeout(patience, get).await.ok().flatten()
+}
+
+fn is_ts(bytes: &[u8]) -> bool {
+    bytes.first() == Some(&0x47) && bytes.get(PACKET).is_none_or(|b| *b == 0x47)
+}
+
+/// Takes the stream until it ends. What it returns counts only if nothing was kept.
+async fn take(http: &reqwest::Client, source: &Source, session: &Session) -> Stage {
+    let mut answer = match ask(http, &source.url, source).await {
+        Ok(answer) => answer,
+        Err(stage) => return stage,
+    };
+    session.answered.store(true, Ordering::Relaxed);
+    let at = answer.url().clone();
+    let mut start = Vec::new();
+    while start.len() < PACKET * 2 {
+        match tokio::time::timeout(Duration::from_secs(12), answer.chunk()).await {
+            Ok(Ok(Some(part))) => start.extend_from_slice(&part),
+            _ => break,
+        }
+    }
+    if is_ts(&start) && start.len() > PACKET {
+        return raw(answer, start, session).await;
+    }
+    if !start.starts_with(b"#EXTM3U") {
+        let page = String::from_utf8_lossy(&start).trim_start().to_ascii_lowercase();
+        return if start.is_empty() || page.starts_with("<!doctype html") || page.starts_with("<html") { Stage::Dead } else { Stage::Direct };
+    }
+    while let Ok(Ok(Some(part))) = tokio::time::timeout(Duration::from_secs(12), answer.chunk()).await {
+        start.extend_from_slice(&part);
+        if start.len() > 4 << 20 {
+            return Stage::Direct;
+        }
+    }
+    hls(http, source, session, &String::from_utf8_lossy(&start), at).await
+}
+
+/// One endless answer. Its time is that of the clock on the wall.
+async fn raw(mut answer: reqwest::Response, mut bytes: Vec<u8>, session: &Session) -> Stage {
+    let mut since = Instant::now();
+    let mut first = true;
+    while let Ok(Ok(Some(part))) = tokio::time::timeout(SILENT, answer.chunk()).await {
+        bytes.extend_from_slice(&part);
+        let age = since.elapsed();
+        if age > Duration::from_secs(2) || (first && age > Duration::from_millis(600)) {
+            // Whole packets only, so that every part can be the first one.
+            let rest = bytes.split_off(bytes.len() / PACKET * PACKET);
+            let whole = std::mem::replace(&mut bytes, rest);
+            if session.add(whole, age.as_millis() as u64).await.is_err() {
+                break;
+            }
+            since = Instant::now();
+            first = false;
+        }
+    }
+    Stage::Dead
+}
+
+#[derive(Debug, PartialEq)]
+struct Variant {
+    url: String,
+    bandwidth: u64,
+    height: u32,
+}
+
+#[derive(Debug, PartialEq)]
+struct Item {
+    url: String,
+    length: u64,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Media {
+    /// The number of the first item.
+    sequence: u64,
+    /// Seconds between two looks at the list.
+    target: u64,
+    items: Vec<Item>,
+    /// Something in it cannot be put one after another.
+    direct: bool,
+}
+
+/// A value of a line such as `#EXT-X-MEDIA:TYPE=AUDIO,URI="a,b.m3u8"`.
+fn value<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let mut rest = line.split_once(':')?.1;
+    loop {
+        let (key, after) = rest.split_once('=')?;
+        let (value, next) = if let Some(quoted) = after.strip_prefix('"') { quoted.split_once('"')? } else { after.split_at(after.find(',').unwrap_or(after.len())) };
+        if key.trim() == name {
+            return Some(value);
+        }
+        rest = next.trim_start_matches(',');
+    }
+}
+
+/// The qualities whose sound is in the same parts, the best first.
+fn variants(text: &str) -> Vec<Variant> {
+    let apart: Vec<&str> = text.lines().filter(|l| l.starts_with("#EXT-X-MEDIA:") && value(l, "TYPE") == Some("AUDIO") && value(l, "URI").is_some()).filter_map(|l| value(l, "GROUP-ID")).collect();
+    let mut all = Vec::new();
+    let mut lines = text.lines().map(str::trim);
+    while let Some(line) = lines.next() {
+        if !line.starts_with("#EXT-X-STREAM-INF:") {
+            continue;
+        }
+        let Some(url) = lines.by_ref().find(|l| !l.is_empty() && !l.starts_with('#')) else { break };
+        if value(line, "AUDIO").is_some_and(|group| apart.contains(&group)) {
+            continue;
+        }
+        let height = value(line, "RESOLUTION").and_then(|r| r.split_once('x')?.1.parse().ok()).unwrap_or(0);
+        all.push(Variant { url: url.into(), bandwidth: value(line, "BANDWIDTH").and_then(|b| b.parse().ok()).unwrap_or(0), height });
+    }
+    all.sort_by_key(|v| std::cmp::Reverse(v.bandwidth));
+    // More than full HD costs much and shows little in a window.
+    if all.iter().any(|v| v.height <= 1080) {
+        all.retain(|v| v.height <= 1080);
+    }
+    all
+}
+
+fn media(text: &str) -> Media {
+    let mut media = Media { target: 6, ..Media::default() };
+    let mut length = None;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            length = rest.split(',').next().and_then(|n| n.trim().parse::<f64>().ok()).filter(|n| n.is_finite() && *n >= 0.0);
+        } else if let Some(n) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            media.sequence = n.trim().parse().unwrap_or(0);
+        } else if let Some(n) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
+            media.target = n.trim().parse::<f64>().map_or(6, |n| n.clamp(1.0, 30.0) as u64);
+        } else if line.starts_with("#EXT-X-KEY:") {
+            media.direct |= value(line, "METHOD") != Some("NONE");
+        } else if ["#EXT-X-MAP", "#EXT-X-BYTERANGE", "#EXT-X-ENDLIST"].iter().any(|t| line.starts_with(t)) {
+            media.direct = true;
+        } else if !line.starts_with('#') {
+            let length = (length.take().unwrap_or(media.target as f64) * 1000.0) as u64;
+            media.items.push(Item { url: line.into(), length });
+        }
+    }
+    media
+}
+
+async fn hls(http: &reqwest::Client, source: &Source, session: &Session, text: &str, at: url::Url) -> Stage {
+    let is_master = text.contains("#EXT-X-STREAM-INF");
+    let mut choices: Vec<String> = if is_master { variants(text).into_iter().filter_map(|v| at.join(&v.url).ok()).map(String::from).collect() } else { vec![at.to_string()] };
+    if choices.is_empty() {
+        return Stage::Direct;
+    }
+    // The next item to take, and since when there was none.
+    let (mut next, mut news) = (None::<u64>, Instant::now());
+    let mut slow = 0;
+    loop {
+        let looked = Instant::now();
+        let list = if !is_master && next.is_none() { Some((text.as_bytes().to_vec(), at.clone())) } else { whole(http, &choices[0], source, Duration::from_secs(12)).await };
+        let mut wait = Duration::from_secs(1);
+        if let Some((bytes, base)) = list.filter(|(b, _)| b.starts_with(b"#EXTM3U")) {
+            let list = media(&String::from_utf8_lossy(&bytes));
+            if list.direct && next.is_none() {
+                return Stage::Direct;
+            }
+            let end = list.sequence + list.items.len() as u64;
+            // At the start a little before the newest; and again so when the server
+            // has begun to count anew.
+            let from = match next {
+                Some(n) if n <= end && n + 1000 > list.sequence => n.max(list.sequence),
+                _ => end.saturating_sub(BEHIND as u64).max(list.sequence),
+            };
+            let mut taken = false;
+            for item in &list.items[(from - list.sequence) as usize..] {
+                let Ok(url) = base.join(&item.url) else { continue };
+                let began = Instant::now();
+                let patience = Duration::from_secs(20);
+                let mut part = whole(http, url.as_str(), source, patience).await;
+                if part.is_none() {
+                    part = whole(http, url.as_str(), source, patience).await;
+                }
+                // One that is missing leaves a gap, and the rest goes on.
+                let Some((bytes, _)) = part else { continue };
+                if !is_ts(&bytes) {
+                    if next.is_none() {
+                        return Stage::Direct;
+                    }
+                    continue;
+                }
+                if session.add(bytes, item.length).await.is_err() {
+                    return Stage::Direct;
+                }
+                next.get_or_insert(from);
+                taken = true;
+                // A line that is too slow for this quality gets the next lower one.
+                slow = if began.elapsed().as_millis() as u64 > item.length * 9 / 10 { slow + 1 } else { 0 };
+                if slow >= 2 && choices.len() > 1 {
+                    choices.remove(0);
+                    slow = 0;
+                }
+            }
+            if taken {
+                news = Instant::now();
+            }
+            next = next.map(|_| end);
+            // As the standard says: the length of a part, and half of it after no news.
+            wait = Duration::from_millis(list.items.last().map_or(list.target * 1000, |i| i.length).clamp(1000, list.target * 1000) / if taken { 1 } else { 2 });
+        }
+        if news.elapsed() > SILENT || (next.is_none() && news.elapsed() > Duration::from_secs(20)) {
+            return Stage::Dead;
+        }
+        tokio::time::sleep(wait.saturating_sub(looked.elapsed()).max(Duration::from_millis(300))).await;
+    }
+}
+
+/// The folder for what is kept, inside of the program's cache.
+pub fn folder(cache: &Path) -> PathBuf {
+    cache.join("live")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_of_a_line() {
+        let line = r#"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="x, y=z",URI="b,c.m3u8""#;
+        assert_eq!(value(line, "TYPE"), Some("AUDIO"));
+        assert_eq!(value(line, "GROUP-ID"), Some("a"));
+        assert_eq!(value(line, "URI"), Some("b,c.m3u8"));
+        assert_eq!(value(line, "LANGUAGE"), None);
+    }
+
+    #[test]
+    fn the_best_quality_with_its_sound_inside() {
+        let text = "#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"apart\",URI=\"a.m3u8\"\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"inside\",NAME=\"x\"\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=9000,RESOLUTION=1920x1080,AUDIO=\"apart\"\napart.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=1000,RESOLUTION=640x360\nlow.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=5000,RESOLUTION=1280x720,AUDIO=\"inside\"\n\n# note\nhigh.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=20000,RESOLUTION=3840x2160\nhuge.m3u8\n";
+        assert_eq!(variants(text).iter().map(|v| v.url.as_str()).collect::<Vec<_>>(), ["high.m3u8", "low.m3u8"]);
+    }
+
+    #[test]
+    fn the_parts_of_a_playlist() {
+        let list = media("#EXTM3U\n#EXT-X-TARGETDURATION:8\n#EXT-X-MEDIA-SEQUENCE:41\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:7.5,\na.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:4,x\nb.ts?q=1\n");
+        assert_eq!((list.sequence, list.target, list.direct), (41, 8, false));
+        assert_eq!(list.items, [Item { url: "a.ts".into(), length: 7500 }, Item { url: "b.ts?q=1".into(), length: 4000 }]);
+        for line in ["#EXT-X-MAP:URI=\"i.mp4\"", "#EXT-X-KEY:METHOD=AES-128,URI=\"k\"", "#EXT-X-ENDLIST"] {
+            assert!(media(&format!("#EXTM3U\n{line}\n#EXTINF:1,\na.ts\n")).direct, "{line}");
+        }
+    }
+
+    fn kept(parts: usize) -> Session {
+        let part = |i| Part { start: i as u64 * 6000, length: 6000, bytes: 1, file: PathBuf::new() };
+        // The first ten are gone already.
+        let kept = Kept { stage: Stage::Ready, parts: (10..10 + parts).map(part).collect(), first: 10, bytes: parts as u64 };
+        Session { id: 1, folder: std::env::temp_dir().join("freetv-none"), kept: Mutex::new(kept), changed: Notify::new(), answered: AtomicBool::new(false), over: AtomicBool::new(false), task: Mutex::default() }
+    }
+
+    #[test]
+    fn where_a_step_goes() {
+        let session = kept(10);
+        assert_eq!(session.span(), (60_000, 120_000));
+        assert_eq!(session.live(0), Some((17, 102_000)));
+        assert_eq!(session.live(109_000), Some((18, 108_000)));
+        assert_eq!(session.live(119_000), Some((18, 108_000)));
+        // To a time, before everything, and after everything.
+        assert_eq!(session.part_at(110_000, 73_000), Some((12, 72_000)));
+        assert_eq!(session.part_at(110_000, 0), Some((10, 60_000)));
+        assert_eq!(session.part_at(70_000, 999_000), Some((19, 114_000)));
+        // A step that is shorter than a part still moves on, or back.
+        assert_eq!(session.part_at(72_500, 73_000), Some((13, 78_000)));
+        assert_eq!(session.part_at(77_000, 76_000), Some((12, 72_000)));
+        assert_eq!(session.part_at(73_000, 72_500), Some((11, 66_000)));
+    }
+}

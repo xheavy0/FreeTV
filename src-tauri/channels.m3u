@@ -1,0 +1,4 @@
+#EXTM3U
+# Streams that a broadcaster shows on its own site and that no open list has yet.
+#EXTINF:-1 tvg-id="Kolkheti89.ge" tvg-country="GE",Kolkheti 89
+https://kolkheti89.ge/tv/live.m3u8
