@@ -13,7 +13,7 @@ export async function invoke(name, args) {
     case "engine":
       return { Ok: "3.0 (demo)" };
     case "channels":
-      return { stale: false, fetched: Date.now() / 1000, channels: await fetch("/dev/channels.json").then((r) => (r.ok ? r.json() : [])) };
+      return { fetched: Date.now() / 1000, channels: await fetch("/dev/channels.json").then((r) => (r.ok ? r.json() : [])) };
     case "check":
       await new Promise((f) => setTimeout(f, 300 + Math.random() * 900));
       return args.source.url.length % 5 ? "live" : "down";

@@ -67,6 +67,8 @@ api! {
     aspect: unsafe extern "C" fn(Ptr, *const c_char) = b"libvlc_video_set_aspect_ratio\0";
     volume: unsafe extern "C" fn(Ptr, c_int) -> c_int = b"libvlc_audio_set_volume\0";
     mute: unsafe extern "C" fn(Ptr, c_int) = b"libvlc_audio_set_mute\0";
+    video_track: unsafe extern "C" fn(Ptr) -> c_int = b"libvlc_video_get_track\0";
+    set_video_track: unsafe extern "C" fn(Ptr, c_int) -> c_int = b"libvlc_video_set_track\0";
     audio_tracks: unsafe extern "C" fn(Ptr) -> *mut RawTrack = b"libvlc_audio_get_track_description\0";
     audio_track: unsafe extern "C" fn(Ptr) -> c_int = b"libvlc_audio_get_track\0";
     set_audio_track: unsafe extern "C" fn(Ptr, c_int) -> c_int = b"libvlc_audio_set_track\0";
@@ -183,6 +185,15 @@ impl Vlc {
     }
     pub fn mute(&self, on: bool) {
         unsafe { (self.api.mute)(self.player, on.into()) }
+    }
+
+    /// −1 where there is none, or where it is off.
+    pub fn video_track(&self) -> i32 {
+        unsafe { (self.api.video_track)(self.player) }
+    }
+    /// With −1 nothing of the picture is decoded any more, and the sound goes on.
+    pub fn set_video_track(&self, id: i32) {
+        unsafe { (self.api.set_video_track)(self.player, id) };
     }
 
     fn list(&self, first: *mut RawTrack) -> Vec<Track> {

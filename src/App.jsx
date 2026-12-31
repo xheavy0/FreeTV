@@ -14,6 +14,8 @@ import Watch from "./Watch.jsx";
 
 /** So long a channel is looked at before it begins to play behind the page. */
 const DWELL = 550;
+/** The list of channels is a day old at most. */
+const FRESH = 24 * 3600;
 
 /** The channels of the database and of the user's own playlists. */
 function useChannels(playlists) {
@@ -25,7 +27,7 @@ function useChannels(playlists) {
       const got = await invoke("channels", { renew });
       setBase({ state: "ready", channels: got.channels, fetched: got.fetched });
       // Shows the old list at once and takes the new one when it is there.
-      if (got.stale && !renew) load(true);
+      if (!renew && Date.now() / 1000 - got.fetched > FRESH) load(true);
     } catch (e) {
       setBase((b) => ({ ...b, busy: false, state: b.channels.length ? "ready" : "failed", error: String(e) }));
     }
@@ -43,7 +45,37 @@ function useChannels(playlists) {
   }, [playlists, own]);
   const again = useCallback((url) => setOwn(({ [url]: _, ...rest }) => rest), []);
   const channels = useMemo(() => [...playlists.flatMap((url) => own[url]?.channels || []), ...base.channels], [base.channels, playlists, own]);
-  return { ...base, channels, own, renew: () => load(true), again };
+  return useMemo(() => ({ ...base, channels, own, renew: () => load(true), again }), [base, channels, own, load, again]);
+}
+
+/** Whether somebody is here: the window is on the screen, and it was used within `ms`. */
+function useWatched(ms) {
+  const [there, setThere] = useState(true);
+  useEffect(() => {
+    let timer,
+      last = 0;
+    const away = () => setThere(false);
+    const back = () => {
+      if (document.hidden) return clearTimeout(timer), away();
+      // The mouse says it a hundred times in a second.
+      if (Date.now() - last < 1000) return;
+      last = Date.now();
+      clearTimeout(timer);
+      timer = setTimeout(away, ms);
+      setThere(true);
+    };
+    const seen = () => ((last = 0), back());
+    const acts = ["pointermove", "pointerdown", "keydown", "wheel"];
+    for (const act of acts) addEventListener(act, back, { passive: true });
+    document.addEventListener("visibilitychange", seen);
+    seen();
+    return () => {
+      clearTimeout(timer);
+      for (const act of acts) removeEventListener(act, back);
+      document.removeEventListener("visibilitychange", seen);
+    };
+  }, [ms]);
+  return there;
 }
 
 export default function App() {
@@ -110,16 +142,29 @@ export default function App() {
   }, [all, prefs.country, prefs.language]);
   const anywhere = useMemo(() => [{ value: "", name: tr("All countries") }, ...countries], [countries]);
 
-  const { open } = player;
+  const { open, rest } = player;
+  const { phase } = player.status;
+  // The picture behind the page is only for the eyes. Without sound it stops when it is
+  // covered, when the window is minimized, and when nobody has been here for a while.
+  const [covered, setCovered] = useState(false);
+  const alone = !useWatched(5 * 60 * 1000);
+  const loud = aloud && aloud === player.channel?.id && !muted && prefs.volume > 0;
+  const rests = !watching && !loud && (alone || covered || place.kind === "search");
   useEffect(() => {
-    if (!hero || watching || !prefs.preview || player.channel?.id === hero.id || isDown(hero.id)) return;
-    const timer = setTimeout(() => open(hero), DWELL);
+    if (!hero || watching || rests || !prefs.preview || (player.channel?.id === hero.id && phase !== "resting") || isDown(hero.id)) return;
+    const timer = setTimeout(() => open(hero, { glance: true }), phase === "resting" && player.channel?.id === hero.id ? 0 : DWELL);
     return () => clearTimeout(timer);
-  }, [hero, watching, prefs.preview, player.channel, open]);
+  }, [hero, watching, rests, prefs.preview, player.channel, phase, open]);
+  useEffect(() => {
+    if (!player.channel || !(rests || (!prefs.preview && !watching && !loud)) || ["resting", "idle", "failed"].includes(phase)) return;
+    // Whoever only scrolls past comes back to the same picture.
+    const timer = setTimeout(rest, alone || !prefs.preview ? 0 : 4000);
+    return () => clearTimeout(timer);
+  }, [rests, alone, prefs.preview, watching, loud, player.channel, phase, rest]);
   // One that does not play makes room for the next, unless the user chose it.
   useEffect(() => {
-    if (!watching && !chosen && player.status.phase === "failed" && first && first.id !== player.channel?.id) open(first);
-  }, [player.status.phase, watching, chosen, first, player.channel, open]);
+    if (!watching && !rests && !chosen && phase === "failed" && first && first.id !== player.channel?.id) open(first, { glance: true });
+  }, [phase, watching, rests, chosen, first, player.channel, open]);
 
   const quiet = muted || !(watching || aloud === player.channel?.id);
   useEffect(() => void invoke("mute", { on: quiet }), [quiet]);
@@ -135,12 +180,12 @@ export default function App() {
       setChosen(channel.id);
       setAloud(channel.id);
       setWatching(true);
-      if (player.channel?.id !== channel.id || player.status.phase === "failed") open(channel);
-      else if (player.status.phase === "paused") invoke("pause", { on: false });
+      if (player.channel?.id !== channel.id || phase === "failed" || phase === "resting") return open(channel);
+      player.watch();
+      if (phase === "paused") invoke("pause", { on: false });
     },
-    [player.channel, player.status.phase, open],
+    [player.channel, player.watch, phase, open],
   );
-  const { phase } = player.status;
   useEffect(() => {
     const id = player.channel?.id;
     if (watching && phase === "playing" && prefs.recent[0] !== id) change((p) => ({ recent: [id, ...p.recent.filter((r) => r !== id)].slice(0, 24) }));
@@ -217,7 +262,15 @@ export default function App() {
     return () => removeEventListener("keydown", key);
   }, [settings, watching, full, phase, place, player.channel, wide, leave, zap, go, step, louder, favour]);
 
-  const picture = player.status.picture && ["playing", "paused", "waiting"].includes(phase);
+  // What the page beneath needs of the player. It does not change with every second.
+  const { picture: has } = player.status;
+  // Behind the page it is smaller than the channel is.
+  const height = player.glance ? 0 : player.status.height;
+  const calm = useMemo(() => ({ channel: player.channel, status: { phase, height } }), [player.channel, phase, height]);
+  const pick = useCallback((k) => (place.kind === "home" ? go({ kind: "all" }, k) : (setCategory(k), setChosen(null))), [place, go]);
+  const choose = useCallback((c) => setChosen(c.id), []);
+
+  const picture = has && ["playing", "paused", "waiting"].includes(phase);
   const behind = watching ? player.channel : hero;
   return (
     <div className={`app${watching ? " watching" : ""}${sidebar ? "" : " folded"}`}>
@@ -226,12 +279,10 @@ export default function App() {
         <>
           <Browse
             countries={anywhere}
-            {...{ list, rows, own, here, shown, place, category, query, setQuery, hero, player, prefs, favour, alive }}
+            {...{ list, rows, own, here, shown, place, category, query, setQuery, hero, prefs, favour, alive, go, watch, choose, setCovered }}
+            player={calm}
             sound={!quiet}
-            setCategory={(k) => (place.kind === "home" ? go({ kind: "all" }, k) : (setCategory(k), setChosen(null)))}
-            go={go}
-            watch={watch}
-            choose={(c) => setChosen(c.id)}
+            setCategory={pick}
           />
           <Sidebar {...{ countries, place, go, sidebar, setSidebar }} settings={() => setSettings(true)} />
         </>

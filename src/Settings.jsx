@@ -102,7 +102,7 @@ export default function Settings({ prefs, change, list, countries, engine, unkep
               {tr("Add")}
             </button>
           </form>
-          <Row icon={ArrowsClockwise} name={tr("List of channels")} about={list.fetched ? tr("From {date}: iptv-org, Free-TV, Famelack, Kodinerds, TDTChannels, Pluto TV, Samsung TV Plus, Roku", { date: new Date(list.fetched * 1000).toLocaleString("en-GB", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }) }) : null}>
+          <Row icon={ArrowsClockwise} name={tr("List of channels")} about={list.fetched ? tr("From {date}: iptv-org, Free-TV, Famelack, Kodinerds, TDTChannels, Pluto TV, Samsung TV Plus, Roku, LG Channels, Local Now, Xumo and others", { date: new Date(list.fetched * 1000).toLocaleString("en-GB", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }) }) : null}>
             <button type="button" className="second" disabled={list.busy} onClick={list.renew}>
               {list.busy ? tr("Loads…") : tr("Renew")}
             </button>

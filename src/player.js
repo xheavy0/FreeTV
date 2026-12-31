@@ -9,6 +9,7 @@ export function usePlayer() {
   const [channel, setChannel] = useState(null);
   const [status, setStatus] = useState(IDLE);
   const [engine, setEngine] = useState(null);
+  const [glance, setGlance] = useState(false);
   const now = useRef({ token: 0, channel: null });
 
   useEffect(() => {
@@ -26,18 +27,25 @@ export function usePlayer() {
     return () => off.forEach((f) => f());
   }, []);
 
-  /** Opens a channel; `first` is the source that is tried first. */
-  const open = useCallback((c, first = 0) => {
+  /** Opens a channel; `first` is the source that is tried first. A `glance` is for behind
+      the page: smaller, and nothing of it is kept, until it is watched. */
+  const open = useCallback((c, { first = 0, glance = false } = {}) => {
     now.current = { token: now.current.token + 1, channel: c };
     setChannel(c);
+    setGlance(glance);
     setStatus({ ...IDLE, phase: "opening", source: first });
-    invoke("play", { token: now.current.token, sources: c.sources, first });
+    invoke("play", { token: now.current.token, sources: c.sources, first, glance });
   }, []);
-  const stop = useCallback(() => {
-    now.current = { token: now.current.token + 1, channel: null };
-    setChannel(null);
-    setStatus(IDLE);
+  /** Stops the stream while nobody sees it. The channel stays chosen, for `open`. */
+  const rest = useCallback(() => {
+    now.current.token++;
+    setStatus({ ...IDLE, phase: "resting" });
     invoke("stop");
   }, []);
-  return { channel, status, engine, open, stop, failed: engine?.Err };
+  /** What plays behind the page is watched from now on. */
+  const watch = useCallback(() => {
+    setGlance(false);
+    invoke("watch");
+  }, []);
+  return { channel, status, engine, glance, open, watch, rest, failed: engine?.Err };
 }

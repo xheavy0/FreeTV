@@ -11,12 +11,13 @@ mod shift;
 mod surface;
 mod vlc;
 
-use catalogue::{Catalogue, Channel, Source};
+use catalogue::{Channel, Source};
 use guide::{Guide, Programme, Wish};
 use player::{Order, Shape};
 use shift::Shift;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc::Sender};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
@@ -41,26 +42,15 @@ impl App {
     }
 }
 
-#[derive(serde::Serialize)]
-struct Listed {
-    stale: bool,
-    fetched: u64,
-    channels: Vec<Channel>,
-}
-impl From<Catalogue> for Listed {
-    fn from(c: Catalogue) -> Self {
-        Self { stale: c.is_stale(), fetched: c.fetched, channels: c.channels }
-    }
-}
-
 /// The channels as they are on the disk, or from the network where there are none
 /// yet or a new list is wanted.
 #[tauri::command]
-async fn channels(app: State<'_, App>, renew: bool) -> Result<Listed, String> {
+async fn channels(app: State<'_, App>, renew: bool) -> Result<tauri::ipc::Response, String> {
+    // It is JSON already, some megabytes of it, and the page reads it as it is.
     if !renew && let Some(kept) = catalogue::kept(&app.cache) {
-        return Ok(kept.into());
+        return Ok(tauri::ipc::Response::new(kept));
     }
-    catalogue::fetch(&app.http, &app.cache).await.map(Into::into)
+    catalogue::fetch(&app.http, &app.cache).await.map(tauri::ipc::Response::new)
 }
 
 #[tauri::command]
@@ -80,12 +70,17 @@ async fn check(app: State<'_, App>, source: Source) -> Result<health::Health, ()
 /// What these channels show now, as far as it is known.
 #[tauri::command]
 async fn guide(app: State<'_, App>, wishes: Vec<Wish>) -> Result<HashMap<String, Programme>, ()> {
-    Ok(app.guide.now(&app.http, &wishes).await)
+    Ok(app.guide.now(&app.http, &app.cache, &wishes).await)
 }
 
 #[tauri::command]
-fn play(app: State<App>, token: u64, sources: Vec<Source>, first: usize) {
-    app.order(Order::Play { token, sources, first });
+fn play(app: State<App>, token: u64, sources: Vec<Source>, first: usize, glance: bool) {
+    app.order(Order::Play { token, sources, first, glance });
+}
+/// What plays behind the page is watched from now on.
+#[tauri::command]
+fn watch(app: State<App>) {
+    app.order(Order::Watch);
 }
 #[tauri::command]
 fn stop(app: State<App>) {
@@ -148,6 +143,23 @@ fn engine(app: State<App>) -> Option<Result<String, String>> {
     app.engine.lock().unwrap().clone()
 }
 
+/// Minimized, the page neither draws nor keeps what it can make again.
+fn seen(window: &tauri::WebviewWindow, on: bool) {
+    let _ = window.with_webview(move |view| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_19};
+        use windows_core::Interface;
+        let controller = view.controller();
+        // SAFETY: calls on the thread of the window, on the page that it has. An older
+        // WebView2 does not know the second one.
+        unsafe {
+            let _ = controller.SetIsVisible(on);
+            if let Ok(page) = controller.CoreWebView2().and_then(|p| p.cast::<ICoreWebView2_19>()) {
+                let _ = page.SetMemoryUsageTargetLevel(if on { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW });
+            }
+        }
+    });
+}
+
 fn begin(handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let window = handle.get_webview_window("main").ok_or("no window")?;
     let size = window.inner_size()?;
@@ -195,7 +207,7 @@ fn main() {
                 responder.respond(logos::answer(&app.http, &app.cache, &url).await);
             });
         })
-        .invoke_handler(tauri::generate_handler![channels, playlist, check, guide, play, stop, pause, volume, mute, shape, audio_track, subtitle, seek, live, disks, keep, engine])
+        .invoke_handler(tauri::generate_handler![channels, playlist, check, guide, play, watch, stop, pause, volume, mute, shape, audio_track, subtitle, seek, live, disks, keep, engine])
         .setup(|app| {
             let http = http()?;
             let cache = app.path().app_cache_dir()?;
@@ -206,11 +218,20 @@ fn main() {
             begin(app.handle())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::Resized(size) = event
-                && size.width > 0
-            {
+            let WindowEvent::Resized(size) = event else { return };
+            // Minimized, it can still say some size of its own.
+            static SEEN: AtomicBool = AtomicBool::new(true);
+            let on = size.width > 0 && !window.is_minimized().unwrap_or(false);
+            let app = window.state::<App>();
+            if SEEN.swap(on, Ordering::Relaxed) != on {
+                app.order(Order::Seen(on));
+                if let Some(page) = window.app_handle().get_webview_window("main") {
+                    seen(&page, on);
+                }
+            }
+            if on {
                 surface::resize(size.width, size.height);
-                window.state::<App>().order(Order::Window(size.width, size.height));
+                app.order(Order::Window(size.width, size.height));
             }
         })
         .build(tauri::generate_context!())

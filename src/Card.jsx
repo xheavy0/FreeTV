@@ -2,6 +2,7 @@ import React, { memo, useEffect, useRef, useState } from "react";
 import { Play, Star } from "@phosphor-icons/react";
 import { initials } from "./channels";
 import { useLogo } from "./logo";
+import { useNear } from "./near";
 import { countryName, tr } from "./words";
 
 /** The logo of a channel, or its letters. */
@@ -12,10 +13,11 @@ export function Logo({ logo, name }) {
 
 /** One channel. `state`: what is known of it (health.js). */
 export default memo(function Card({ channel, state, on, favourite, watch, favour, focus }) {
-  const logo = useLogo(channel);
+  const [ref, near] = useNear();
+  const logo = useLogo(channel, near);
   const down = state === "down" || state === "geo";
   return (
-    <div className={`card${logo.pale ? " pale" : ""}${logo.full ? " full" : ""}${down ? " down" : ""}${on ? " on" : ""}`} style={{ "--ground": logo.ground }}>
+    <div ref={ref} className={`card${logo.pale ? " pale" : ""}${logo.full ? " full" : ""}${down ? " down" : ""}${on ? " on" : ""}`} style={{ "--ground": logo.ground }}>
       <button type="button" className="card-face" aria-label={channel.name} data-card onClick={() => watch(channel)} onFocus={(e) => e.target.matches(":focus-visible") && focus?.(channel)}>
         <Logo logo={logo} name={channel.name} />
         <span className="card-play">

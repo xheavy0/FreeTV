@@ -85,7 +85,7 @@ export default function Watch({ player, prefs, change, muted, setMuted, full, wi
     channel.sources.length > 1 && {
       name: tr("Source"),
       icon: <Broadcast size={16} />,
-      items: channel.sources.map((s, i) => ({ key: s.url, name: [tr("Source {n}", { n: i + 1 }), /^(SD|HD|UHD)$/.test(s.feed) ? null : s.feed, s.quality].filter(Boolean).join(" · "), on: i === status.source, act: () => player.open(channel, i) })),
+      items: channel.sources.map((s, i) => ({ key: s.url, name: [tr("Source {n}", { n: i + 1 }), /^(SD|HD|UHD)$/.test(s.feed) ? null : s.feed, s.quality].filter(Boolean).join(" · "), on: i === status.source, act: () => player.open(channel, { first: i }) })),
     },
     status.audio.length > 1 && { name: tr("Sound track"), icon: <Waveform size={16} />, items: status.audio.map((t) => ({ key: t.id, name: t.name, on: t.id === status.audio_track, act: () => invoke("audio_track", { id: t.id }) })) },
     { name: tr("Picture"), icon: <FrameCorners size={16} />, items: looks.map(([key, name]) => ({ key, name, on: prefs.shape === key, act: () => change({ shape: key }) })) },

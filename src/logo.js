@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 import { logoAddress } from "./bridge";
 
 const SIZE = 44;
+/** The longest side of a logo on the page. Some come with eight thousand dots. */
+const MOST = Math.round(320 * Math.min(2, globalThis.devicePixelRatio || 1));
 const looks = new Map();
 
 const mix = (a, b, t) => a.map((v, i) => Math.round(v + (b[i] - v) * t));
@@ -54,45 +56,60 @@ export function ownLook(name) {
   return { ground: `linear-gradient(160deg, hsl(${hue} 26% 27%), hsl(${hue} 24% 13%))`, tint: `hsl(${hue} 34% 42%)`, pale: false };
 }
 
+/** The picture on a canvas, no longer than `most`. */
+function drawn(img, most) {
+  const [w, h] = [img.naturalWidth || img.width || SIZE, img.naturalHeight || img.height || SIZE];
+  const scale = most / Math.max(w, h);
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(w * scale));
+  canvas.height = Math.max(1, Math.round(h * scale));
+  // In plain memory: hundreds of these would stay on the graphics card for a while.
+  const to = canvas.getContext("2d", { willReadFrequently: true });
+  to.imageSmoothingQuality = "high";
+  to.drawImage(img, 0, 0, canvas.width, canvas.height);
+  return canvas;
+}
+
+async function made(url) {
+  const img = new Image();
+  img.crossOrigin = "anonymous";
+  img.src = logoAddress(url);
+  try {
+    // Beside the page's own work, which does not wait for it.
+    await img.decode();
+  } catch {
+    return null;
+  }
+  try {
+    // The large ones are let go: only a small copy stays in the memory.
+    const large = Math.max(img.naturalWidth, img.naturalHeight) > MOST;
+    const from = large ? drawn(img, MOST) : img;
+    const small = drawn(from, SIZE);
+    const colours = look(small.getContext("2d").getImageData(0, 0, small.width, small.height).data, small.width, small.height) || {};
+    const copy = large && (await new Promise((done) => from.toBlob(done, "image/webp", 0.92)));
+    if (large) from.width = 0;
+    return { src: copy ? URL.createObjectURL(copy) : img.src, ...colours };
+  } catch {
+    return { src: img.src };
+  }
+}
+
 function load(url) {
-  if (!looks.has(url))
-    looks.set(
-      url,
-      new Promise((done) => {
-        const img = new Image();
-        img.crossOrigin = "anonymous";
-        img.onerror = () => done(null);
-        img.onload = () => {
-          const scale = SIZE / Math.max(img.naturalWidth || SIZE, img.naturalHeight || SIZE);
-          const w = Math.max(1, Math.round((img.naturalWidth || SIZE) * scale)),
-            h = Math.max(1, Math.round((img.naturalHeight || SIZE) * scale));
-          const canvas = document.createElement("canvas");
-          canvas.width = w;
-          canvas.height = h;
-          const to = canvas.getContext("2d", { willReadFrequently: true });
-          try {
-            to.drawImage(img, 0, 0, w, h);
-            done({ src: img.src, ...(look(to.getImageData(0, 0, w, h).data, w, h) || {}) });
-          } catch {
-            done({ src: img.src });
-          }
-        };
-        img.src = logoAddress(url);
-      }),
-    );
+  if (!looks.has(url)) looks.set(url, made(url));
   return looks.get(url);
 }
 
-/** `{ src, ground, tint, pale, full }`; without `src` the card shows letters. */
-export function useLogo(channel) {
+/** `{ src, ground, tint, pale, full }`; without `src` the card shows letters. It is
+    fetched when it is `near` the window. */
+export function useLogo(channel, near = true) {
   const [got, set] = useState(null);
   const url = channel?.logo;
   useEffect(() => {
-    if (!url) return;
+    if (!url || !near) return;
     let on = true;
     load(url).then((l) => on && set({ url, l }));
     return () => (on = false);
-  }, [url]);
+  }, [url, near]);
   const l = got?.url === url ? got?.l : null;
   return { ...ownLook(channel?.name || ""), ...l, waits: Boolean(url) && got?.url !== url };
 }

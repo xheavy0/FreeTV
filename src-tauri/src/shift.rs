@@ -6,6 +6,9 @@
 //! It works where the stream is MPEG-TS, alone or as HLS: such parts can be put
 //! one after another. Everything else (sound in a playlist of its own, MP4 parts,
 //! encrypted parts, DASH) libVLC opens itself, without rewinding.
+//!
+//! A channel that is only glanced at, behind the page, costs as little as it can: a
+//! smaller picture, and nothing on the disk. Once it is watched it gets the best one.
 
 use crate::catalogue::Source;
 use crate::health::{agent, send};
@@ -21,10 +24,17 @@ use tokio::sync::Notify;
 /// As much as is kept. The oldest goes first.
 const LONGEST: u64 = 2 * 3600 * 1000;
 const LARGEST: u64 = 4 << 30;
+/// As much as stays in the memory of a stream that is not kept on the disk.
+const GLANCE: u64 = 30_000;
+const GLANCE_BYTES: u64 = 24 << 20;
+/// The lines that are enough for a picture behind the page.
+const SMALL: u32 = 576;
 /// A live stream begins so many parts before its newest, as every player does.
 const BEHIND: usize = 3;
 /// A stream that brings nothing new for so long is over.
 const SILENT: Duration = Duration::from_secs(30);
+/// So much earlier than it is played libVLC gets a part, while a better one may still come.
+const AHEAD: Duration = Duration::from_secs(4);
 const PACKET: usize = 188;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,7 +54,15 @@ struct Part {
     start: u64,
     length: u64,
     bytes: u64,
-    file: PathBuf,
+    /// Its number in the playlist, the same in every quality.
+    sequence: u64,
+    place: Place,
+}
+
+#[derive(Clone)]
+enum Place {
+    File(PathBuf),
+    Memory(Arc<Vec<u8>>),
 }
 
 struct Kept {
@@ -53,14 +71,21 @@ struct Kept {
     /// The number of `parts[0]`: older ones are gone.
     first: usize,
     bytes: u64,
+    /// The number after the last part that libVLC got.
+    given: usize,
 }
 
 pub struct Session {
     id: u64,
-    /// None: nothing of it is kept, and libVLC opens the stream itself.
+    /// None: nothing of it is kept, and libVLC opens the stream itself, unless it is only glanced at.
     folder: Option<PathBuf>,
     kept: Mutex<Kept>,
     changed: Notify,
+    glance: AtomicBool,
+    /// It is watched from now on.
+    watched: Notify,
+    /// libVLC gets the parts only shortly before it plays them, while better ones may still come.
+    paced: AtomicBool,
     /// Its server said something.
     answered: AtomicBool,
     /// Nothing more will come.
@@ -80,6 +105,19 @@ impl Session {
     }
     pub fn is_over(&self) -> bool {
         self.over.load(Ordering::Relaxed)
+    }
+
+    pub fn is_glance(&self) -> bool {
+        self.glance.load(Ordering::Relaxed)
+    }
+    /// From the next part on it is kept, and in the best quality.
+    pub fn watch(&self) {
+        self.glance.store(false, Ordering::Relaxed);
+        self.watched.notify_one();
+    }
+    /// It can be rewound.
+    pub fn rewinds(&self) -> bool {
+        self.folder.is_some() && !self.is_glance() && self.stage() == Stage::Ready
     }
 
     /// From when to when it can be played.
@@ -114,23 +152,43 @@ impl Session {
         Some((kept.first + at, kept.parts[at].start))
     }
 
-    async fn add(&self, bytes: Vec<u8>, length: u64) -> std::io::Result<()> {
+    fn pace(&self, on: bool) {
+        self.paced.store(on, Ordering::Relaxed);
+        self.changed.notify_waiters();
+    }
+
+    /// Puts a part on the disk, or in the memory when it is only glanced at.
+    async fn store(&self, bytes: Vec<u8>) -> std::io::Result<Place> {
         static NUMBER: AtomicU64 = AtomicU64::new(0);
-        let Some(folder) = &self.folder else { return Err(std::io::ErrorKind::NotFound.into()) };
-        let file = folder.join(format!("{}.ts", NUMBER.fetch_add(1, Ordering::Relaxed)));
-        tokio::fs::write(&file, &bytes).await?;
+        Ok(match &self.folder {
+            Some(folder) if !self.is_glance() => {
+                let file = folder.join(format!("{}.ts", NUMBER.fetch_add(1, Ordering::Relaxed)));
+                tokio::fs::write(&file, &bytes).await?;
+                Place::File(file)
+            }
+            _ => Place::Memory(Arc::new(bytes)),
+        })
+    }
+
+    async fn add(&self, bytes: Vec<u8>, length: u64, sequence: u64) -> std::io::Result<()> {
+        let size = bytes.len() as u64;
+        let place = self.store(bytes).await?;
+        // The player is some parts behind the newest, so a few more than those stay.
+        let (longest, largest, least) = if matches!(place, Place::File(_)) { (LONGEST, LARGEST, BEHIND) } else { (GLANCE, GLANCE_BYTES, BEHIND + 2) };
         let gone = {
             let mut kept = self.kept.lock().unwrap();
             let start = kept.parts.back().map_or(0, |p| p.start + p.length);
-            kept.bytes += bytes.len() as u64;
-            kept.parts.push_back(Part { start, length, bytes: bytes.len() as u64, file });
+            kept.bytes += size;
+            kept.parts.push_back(Part { start, length, bytes: size, sequence, place });
             kept.stage = Stage::Ready;
             let mut gone = Vec::new();
-            while kept.parts.len() > BEHIND && (kept.bytes > LARGEST || start + length - kept.parts[0].start > LONGEST) {
+            while kept.parts.len() > least && (kept.bytes > largest || start + length - kept.parts[0].start > longest) {
                 let old = kept.parts.pop_front().unwrap();
                 kept.first += 1;
                 kept.bytes -= old.bytes;
-                gone.push(old.file);
+                if let Place::File(file) = old.place {
+                    gone.push(file);
+                }
             }
             gone
         };
@@ -141,11 +199,42 @@ impl Session {
         Ok(())
     }
 
-    /// The file of a part. For one that is gone, the oldest that is left.
-    fn file(&self, number: usize) -> Option<(usize, PathBuf)> {
-        let kept = self.kept.lock().unwrap();
+    /// Where a part is that libVLC gets now, and its length. For one that is gone, the oldest that is left.
+    fn give(&self, number: usize) -> Option<(usize, Place, u64)> {
+        let mut kept = self.kept.lock().unwrap();
         let number = number.max(kept.first);
-        kept.parts.get(number - kept.first).map(|p| (number, p.file.clone()))
+        let found = kept.parts.get(number - kept.first).map(|p| (number, p.place.clone(), p.length))?;
+        kept.given = number + 1;
+        Some(found)
+    }
+
+    /// The parts that libVLC has not got yet, the newest first: number, number in the playlist, length.
+    fn waiting(&self) -> Vec<(usize, u64, u64)> {
+        let kept = self.kept.lock().unwrap();
+        kept.parts.iter().enumerate().map(|(at, p)| (kept.first + at, p.sequence, p.length)).filter(|(n, ..)| *n >= kept.given).rev().collect()
+    }
+
+    /// Puts a better one in the place of such a part. False: it is too late for it.
+    async fn better(&self, number: usize, bytes: Vec<u8>) -> bool {
+        let size = bytes.len() as u64;
+        let Ok(place) = self.store(bytes).await else { return false };
+        let late = {
+            let mut kept = self.kept.lock().unwrap();
+            let (first, given) = (kept.first, kept.given);
+            match number.checked_sub(first).filter(|_| number >= given).and_then(|at| kept.parts.get_mut(at)) {
+                Some(part) => {
+                    let before = std::mem::replace(&mut part.bytes, size);
+                    part.place = place;
+                    kept.bytes = kept.bytes + size - before;
+                    None
+                }
+                None => Some(place),
+            }
+        };
+        if let Some(Place::File(file)) = &late {
+            let _ = tokio::fs::remove_file(file).await;
+        }
+        late.is_none()
     }
 
     pub fn close(&self) {
@@ -222,13 +311,15 @@ impl Shift {
     }
 
     /// Begins to take a stream. What was taken before is thrown away.
-    pub fn open(&self, source: &Source) -> Arc<Session> {
+    pub fn open(&self, source: &Source, glance: bool) -> Arc<Session> {
         let id = self.count.fetch_add(1, Ordering::Relaxed);
         let session = Arc::new(Session {
             id,
             folder: self.folder.lock().unwrap().as_ref().map(|f| f.join(id.to_string())),
-            kept: Mutex::new(Kept { stage: Stage::Asking, parts: VecDeque::new(), first: 0, bytes: 0 }),
+            kept: Mutex::new(Kept { stage: Stage::Asking, parts: VecDeque::new(), first: 0, bytes: 0, given: 0 }),
             changed: Notify::new(),
+            glance: AtomicBool::new(glance),
+            watched: Notify::new(), paced: AtomicBool::new(false),
             answered: AtomicBool::new(false),
             over: AtomicBool::new(false),
             task: Mutex::default(),
@@ -302,13 +393,24 @@ async fn serve(mut stream: TcpStream, now: &Mutex<Option<Arc<Session>>>, secret:
         return stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
     };
     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").await?;
+    // How much libVLC has got, in time.
+    let (began, mut got) = (Instant::now(), Duration::ZERO);
     loop {
         // Before the look at the list, or a part that comes in between would be missed.
         let changed = session.changed.notified();
-        if let Some((at, file)) = session.file(number) {
-            // It can be thrown away just now, after a long pause.
-            if let Ok(bytes) = tokio::fs::read(file).await {
-                stream.write_all(&bytes).await?;
+        let early = got.saturating_sub(AHEAD).saturating_sub(began.elapsed());
+        if session.paced.load(Ordering::Relaxed) && !early.is_zero() && !session.is_over() {
+            let _ = tokio::time::timeout(early, changed).await;
+        } else if let Some((at, place, length)) = session.give(number) {
+            got += Duration::from_millis(length);
+            match place {
+                Place::Memory(bytes) => stream.write_all(&bytes).await?,
+                // It can be thrown away just now, after a long pause.
+                Place::File(file) => {
+                    if let Ok(bytes) = tokio::fs::read(file).await {
+                        stream.write_all(&bytes).await?;
+                    }
+                }
             }
             number = at + 1;
         } else if session.is_over() {
@@ -360,14 +462,15 @@ async fn take(http: &reqwest::Client, source: &Source, session: &Session) -> Sta
             _ => break,
         }
     }
-    if is_ts(&start) && start.len() > PACKET && session.folder.is_some() {
+    let takes = session.folder.is_some() || session.is_glance();
+    if is_ts(&start) && start.len() > PACKET && takes {
         return raw(answer, start, session).await;
     }
     if !start.starts_with(b"#EXTM3U") {
         let page = String::from_utf8_lossy(&start).trim_start().to_ascii_lowercase();
         return if start.is_empty() || page.starts_with("<!doctype html") || page.starts_with("<html") { Stage::Dead } else { Stage::Direct };
     }
-    if session.folder.is_none() {
+    if !takes {
         return Stage::Direct;
     }
     while let Ok(Ok(Some(part))) = tokio::time::timeout(Duration::from_secs(12), answer.chunk()).await {
@@ -390,7 +493,7 @@ async fn raw(mut answer: reqwest::Response, mut bytes: Vec<u8>, session: &Sessio
             // Whole packets only, so that every part can be the first one.
             let rest = bytes.split_off(bytes.len() / PACKET * PACKET);
             let whole = std::mem::replace(&mut bytes, rest);
-            if session.add(whole, age.as_millis() as u64).await.is_err() {
+            if session.add(whole, age.as_millis() as u64, 0).await.is_err() {
                 break;
             }
             since = Instant::now();
@@ -461,6 +564,13 @@ fn variants(text: &str) -> Vec<Variant> {
     all
 }
 
+/// The best of them for a picture behind the page. One without lines can be sound alone.
+fn small(all: &[Variant]) -> usize {
+    let lines = all.iter().any(|v| v.height > 0);
+    let fits = |v: &Variant| if lines { (1..=SMALL).contains(&v.height) } else { v.bandwidth <= 2_500_000 };
+    all.iter().position(fits).or_else(|| all.iter().rposition(|v| v.height > 0)).unwrap_or(all.len().saturating_sub(1))
+}
+
 fn media(text: &str) -> Media {
     let mut media = Media { target: 6, ..Media::default() };
     let mut length = None;
@@ -483,23 +593,58 @@ fn media(text: &str) -> Media {
     media
 }
 
+/// What libVLC has not got yet comes once more, now in the best quality. The newest first:
+/// so the picture gets better once, and never goes back.
+async fn sharpen(http: &reqwest::Client, source: &Source, session: &Session, list: &Media, base: &url::Url) {
+    for (number, sequence, length) in session.waiting() {
+        let item = sequence.checked_sub(list.sequence).and_then(|at| list.items.get(at as usize)).filter(|i| i.length.abs_diff(length) < 1500);
+        let Some(url) = item.and_then(|i| base.join(&i.url).ok()) else { return };
+        let began = Instant::now();
+        let Some((bytes, _)) = whole(http, url.as_str(), source, Duration::from_millis(length)).await else { return };
+        // On a slow line the next new part is more important.
+        if !is_ts(&bytes) || !session.better(number, bytes).await || began.elapsed().as_millis() as u64 > length / 3 {
+            return;
+        }
+    }
+}
+
 async fn hls(http: &reqwest::Client, source: &Source, session: &Session, text: &str, at: url::Url) -> Stage {
     let is_master = text.contains("#EXT-X-STREAM-INF");
-    let mut choices: Vec<String> = if is_master { variants(text).into_iter().filter_map(|v| at.join(&v.url).ok()).map(String::from).collect() } else { vec![at.to_string()] };
+    let mut choices = if is_master { variants(text) } else { vec![Variant { url: at.to_string(), bandwidth: 0, height: 0 }] };
     if choices.is_empty() {
         return Stage::Direct;
     }
     // The next item to take, and since when there was none.
     let (mut next, mut news) = (None::<u64>, Instant::now());
     let mut slow = 0;
+    // The parts so far are of a lower quality, only for a glance.
+    let mut coarse = false;
     loop {
         let looked = Instant::now();
-        let list = if !is_master && next.is_none() { Some((text.as_bytes().to_vec(), at.clone())) } else { whole(http, &choices[0], source, Duration::from_secs(12)).await };
+        // The same parts have the same numbers in every quality, so it can change on the way.
+        let glance = session.is_glance();
+        let choice = if glance { small(&choices) } else { 0 };
+        if choice > 0 && !coarse {
+            coarse = true;
+            session.pace(true);
+        }
+        let list = if !is_master && next.is_none() {
+            Some((text.as_bytes().to_vec(), at.clone()))
+        } else if let Ok(url) = at.join(&choices[choice].url) {
+            whole(http, url.as_str(), source, Duration::from_secs(12)).await
+        } else {
+            None
+        };
         let mut wait = Duration::from_secs(1);
         if let Some((bytes, base)) = list.filter(|(b, _)| b.starts_with(b"#EXTM3U")) {
             let list = media(&String::from_utf8_lossy(&bytes));
             if list.direct && next.is_none() {
                 return Stage::Direct;
+            }
+            if coarse && !glance {
+                sharpen(http, source, session, &list, &base).await;
+                coarse = false;
+                session.pace(false);
             }
             let end = list.sequence + list.items.len() as u64;
             // At the start a little before the newest; and again so when the server
@@ -508,8 +653,8 @@ async fn hls(http: &reqwest::Client, source: &Source, session: &Session, text: &
                 Some(n) if n <= end && n + 1000 > list.sequence => n.max(list.sequence),
                 _ => end.saturating_sub(BEHIND as u64).max(list.sequence),
             };
-            let mut taken = false;
-            for item in &list.items[(from - list.sequence) as usize..] {
+            let (mut taken, mut done) = (false, end);
+            for (number, item) in (from..).zip(&list.items[(from - list.sequence) as usize..]) {
                 let Ok(url) = base.join(&item.url) else { continue };
                 let began = Instant::now();
                 let patience = Duration::from_secs(20);
@@ -525,7 +670,7 @@ async fn hls(http: &reqwest::Client, source: &Source, session: &Session, text: &
                     }
                     continue;
                 }
-                if session.add(bytes, item.length).await.is_err() {
+                if session.add(bytes, item.length, number).await.is_err() {
                     return Stage::Direct;
                 }
                 next.get_or_insert(from);
@@ -533,21 +678,27 @@ async fn hls(http: &reqwest::Client, source: &Source, session: &Session, text: &
                 // A line that is too slow for this quality gets the next lower one.
                 slow = if began.elapsed().as_millis() as u64 > item.length * 9 / 10 { slow + 1 } else { 0 };
                 if slow >= 2 && choices.len() > 1 {
-                    choices.remove(0);
+                    choices.remove(choice);
                     slow = 0;
+                }
+                // It is watched now: the rest of these come in the better quality.
+                if glance && !session.is_glance() && choice > 0 {
+                    done = number + 1;
+                    break;
                 }
             }
             if taken {
                 news = Instant::now();
             }
-            next = next.map(|_| end);
+            next = next.map(|_| done);
             // As the standard says: the length of a part, and half of it after no news.
             wait = Duration::from_millis(list.items.last().map_or(list.target * 1000, |i| i.length).clamp(1000, list.target * 1000) / if taken { 1 } else { 2 });
         }
         if news.elapsed() > SILENT || (next.is_none() && news.elapsed() > Duration::from_secs(20)) {
             return Stage::Dead;
         }
-        tokio::time::sleep(wait.saturating_sub(looked.elapsed()).max(Duration::from_millis(300))).await;
+        // Whoever begins to watch does not wait for the next look.
+        let _ = tokio::time::timeout(wait.saturating_sub(looked.elapsed()).max(Duration::from_millis(300)), session.watched.notified()).await;
     }
 }
 
@@ -580,6 +731,45 @@ mod tests {
     }
 
     #[test]
+    fn a_small_picture_for_a_glance() {
+        let all = |list: &[(u32, u64)]| list.iter().map(|&(height, bandwidth)| Variant { url: String::new(), bandwidth, height }).collect::<Vec<_>>();
+        assert_eq!(small(&all(&[(1080, 7_000), (720, 4_000), (540, 2_000), (360, 1_000), (0, 64)])), 2);
+        // None that small: the smallest with a picture, and not the sound alone.
+        assert_eq!(small(&all(&[(1080, 7_000), (720, 4_000), (0, 64)])), 1);
+        // Nothing is said of the lines.
+        assert_eq!(small(&all(&[(0, 5_000_000), (0, 2_000_000), (0, 900_000)])), 1);
+        assert_eq!(small(&all(&[(0, 5_000_000)])), 0);
+    }
+
+    #[tokio::test]
+    async fn a_glance_stays_in_the_memory_until_it_is_watched() {
+        let folder = std::env::temp_dir().join(format!("freetv-glance-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut session = kept(0);
+        (session.folder, session.glance) = (Some(folder.clone()), AtomicBool::new(true));
+        let files = || std::fs::read_dir(&folder).unwrap().count();
+        let parts = |s: &Session| s.kept.lock().unwrap().parts.len();
+        for n in 0..12 {
+            session.add(vec![0x47; PACKET], 6000, 100 + n).await.unwrap();
+        }
+        // Half a minute of it, and no timeline.
+        assert_eq!((parts(&session), files(), session.rewinds()), (5, 0, false));
+        assert_eq!(session.span(), (42_000, 72_000));
+        session.watch();
+        session.add(vec![0x47; PACKET], 6000, 112).await.unwrap();
+        assert_eq!((parts(&session), files(), session.rewinds()), (6, 1, true));
+        assert!(matches!(session.give(22), Some((22, Place::File(_), 6000))));
+        // Two parts wait for libVLC when it has got 17 to 20. They can still get better, and those that it has cannot.
+        assert!(matches!(session.give(0), Some((17, Place::Memory(_), 6000))) && session.give(20).is_some());
+        assert_eq!(session.waiting(), [(22, 112, 6000), (21, 111, 6000)]);
+        assert!(session.better(21, vec![0x47; 3 * PACKET]).await && !session.better(20, vec![0x47; 3 * PACKET]).await);
+        assert_eq!((files(), session.kept.lock().unwrap().bytes), (2, 8 * PACKET as u64));
+        assert!(matches!(session.give(21), Some((21, Place::File(_), 6000))));
+        drop(session);
+        assert!(!folder.exists());
+    }
+
+    #[test]
     fn the_parts_of_a_playlist() {
         let list = media("#EXTM3U\n#EXT-X-TARGETDURATION:8\n#EXT-X-MEDIA-SEQUENCE:41\n#EXT-X-KEY:METHOD=NONE\n#EXTINF:7.5,\na.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:4,x\nb.ts?q=1\n");
         assert_eq!((list.sequence, list.target, list.direct), (41, 8, false));
@@ -590,10 +780,10 @@ mod tests {
     }
 
     fn kept(parts: usize) -> Session {
-        let part = |i| Part { start: i as u64 * 6000, length: 6000, bytes: 1, file: PathBuf::new() };
+        let part = |i| Part { start: i as u64 * 6000, length: 6000, bytes: 1, sequence: i as u64, place: Place::File(PathBuf::new()) };
         // The first ten are gone already.
-        let kept = Kept { stage: Stage::Ready, parts: (10..10 + parts).map(part).collect(), first: 10, bytes: parts as u64 };
-        Session { id: 1, folder: None, kept: Mutex::new(kept), changed: Notify::new(), answered: AtomicBool::new(false), over: AtomicBool::new(false), task: Mutex::default() }
+        let kept = Kept { stage: Stage::Ready, parts: (10..10 + parts).map(part).collect(), first: 10, bytes: parts as u64, given: 0 };
+        Session { id: 1, folder: None, kept: Mutex::new(kept), changed: Notify::new(), glance: AtomicBool::new(false), watched: Notify::new(), paced: AtomicBool::new(false), answered: AtomicBool::new(false), over: AtomicBool::new(false), task: Mutex::default() }
     }
 
     #[tokio::test]

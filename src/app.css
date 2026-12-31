@@ -649,6 +649,8 @@
   gap: 16px;
   margin: -4px 0 0 -4px;
   padding: 4px 40px 4px 4px;
+  /* As high as its cards, before they are there. */
+  min-height: 166px;
   overflow-x: auto;
   scrollbar-width: none;
 }

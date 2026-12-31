@@ -1,6 +1,6 @@
 [package]
 name = "freetv"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Free TV: free live TV channels of the world, played by libVLC"
 license = "MIT"
@@ -23,6 +23,9 @@ percent-encoding = "2"
 flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
+# The same as Tauri's own: they speak to its page.
+webview2-com = "0.39"
+windows-core = "0.62"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
 
 # Without LTO: it took minutes and the program's own code is small beside libVLC.

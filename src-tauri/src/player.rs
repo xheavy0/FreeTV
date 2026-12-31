@@ -21,6 +21,7 @@ const LAST: Duration = Duration::from_secs(28);
 /// A picture that stands still so long is "loading", and after so long the source is given up.
 const STILL: Duration = Duration::from_secs(3);
 const STUCK: Duration = Duration::from_secs(15);
+const BLINK: Duration = Duration::from_millis(1200);
 /// A source that played so long and broke gets another try before the next one.
 const GOOD: Duration = Duration::from_secs(20);
 
@@ -37,7 +38,11 @@ pub enum Shape {
 }
 
 pub enum Order {
-    Play { token: u64, sources: Vec<Source>, first: usize },
+    /// `glance`: only behind the page, until `Watch`.
+    Play { token: u64, sources: Vec<Source>, first: usize, glance: bool },
+    Watch,
+    /// The window is on the screen, or it is minimized.
+    Seen(bool),
     Stop,
     Pause(bool),
     Volume(i32),
@@ -109,6 +114,8 @@ struct Playing {
     time: i64,
     /// When it began to play, if it did.
     began: Option<Instant>,
+    /// When there was last a picture.
+    pictured: Option<Instant>,
 }
 
 struct Player {
@@ -120,6 +127,10 @@ struct Player {
     muted: bool,
     shape: Shape,
     window: (u32, u32),
+    glance: bool,
+    seen: bool,
+    /// The track of the picture that is off, because nobody sees it.
+    unseen: Option<i32>,
 }
 
 fn options(source: &Source) -> Vec<String> {
@@ -151,7 +162,14 @@ impl Playing {
 impl Player {
     fn start(&mut self, at: usize) {
         let Some(now) = &mut self.now else { return };
-        now.session = self.shift.open(&now.sources[at]);
+        now.session = self.shift.open(&now.sources[at], self.glance);
+        self.begin(at);
+    }
+
+    /// Waits for the stream that was opened.
+    fn begin(&mut self, at: usize) {
+        let Some(now) = &mut self.now else { return };
+        self.unseen = None;
         now.given = false;
         now.from = 0;
         now.air = None;
@@ -160,6 +178,7 @@ impl Player {
         now.moved = now.since;
         now.time = 0;
         now.began = None;
+        now.pictured = None;
         self.vlc.stop();
         self.status = Status { token: self.status.token, phase: Phase::Opening, source: at, audio_track: -1, subtitle: -1, ..Status::default() };
     }
@@ -217,8 +236,9 @@ impl Player {
 
     fn obey(&mut self, order: Order) {
         match order {
-            Order::Play { token, sources, first } => {
+            Order::Play { token, sources, first, glance } => {
                 self.status = Status { token, ..Status::default() };
+                self.glance = glance;
                 if sources.is_empty() {
                     self.now = None;
                     self.vlc.stop();
@@ -228,9 +248,22 @@ impl Player {
                 }
                 let first = first.min(sources.len() - 1);
                 let at = Instant::now();
-                let session = self.shift.open(&sources[first]);
-                self.now = Some(Playing { left: sources.len() - 1, sources, session, given: false, from: 0, air: None, seeks: false, since: at, moved: at, time: 0, began: None });
-                self.start(first);
+                let session = self.shift.open(&sources[first], glance);
+                self.now = Some(Playing { left: sources.len() - 1, sources, session, given: false, from: 0, air: None, seeks: false, since: at, moved: at, time: 0, began: None, pictured: None });
+                self.begin(first);
+            }
+            Order::Watch => {
+                self.glance = false;
+                if let Some(now) = &self.now {
+                    now.session.watch();
+                }
+            }
+            Order::Seen(on) => {
+                self.seen = on;
+                if let Some(track) = self.unseen.take_if(|_| on) {
+                    self.vlc.set_video_track(track);
+                    self.apply_shape();
+                }
             }
             Order::Stop => {
                 self.now = None;
@@ -343,11 +376,15 @@ impl Player {
             _ if now.moved.elapsed() > STILL => Phase::Waiting,
             _ => Phase::Playing,
         };
-        if !now.seeks {
+        // Another quality makes the picture anew, in a quarter of a second. The page keeps it meanwhile.
+        if picture {
+            now.pictured = Some(Instant::now());
+        }
+        if !now.seeks && (picture || now.pictured.is_none_or(|at| at.elapsed() > BLINK)) {
             status.picture = picture;
             (status.width, status.height) = if picture { self.vlc.size() } else { (0, 0) };
         }
-        status.rewinds = now.session.stage() == Stage::Ready;
+        status.rewinds = now.session.rewinds();
         if status.rewinds {
             let (oldest, air) = (now.session.span().0, now.air());
             let at = now.position().clamp(oldest, air.max(oldest));
@@ -355,6 +392,14 @@ impl Player {
             status.live = now.air.is_none() || air.saturating_sub(at) < NEAR;
         }
         if now.began.is_some() {
+            // Minimized, only the sound is of use. One without sound needs its picture to go on.
+            if !self.seen && self.unseen.is_none() && picture && !status.audio.is_empty() {
+                let track = self.vlc.video_track();
+                if track >= 0 {
+                    self.vlc.set_video_track(-1);
+                    self.unseen = Some(track);
+                }
+            }
             status.audio = self.vlc.audio_tracks();
             status.audio_track = self.vlc.audio_track();
             status.subtitles = self.vlc.subtitles();
@@ -387,11 +432,12 @@ pub fn start(folder: PathBuf, hwnd: isize, shift: Arc<Shift>, say: impl Fn(&Stat
             Err(e) => return ready(Err(e)),
         };
         ready(Ok(vlc.version()));
-        let mut player = Player { vlc, shift, now: None, status: Status::default(), volume: 80, muted: false, shape: Shape::Fit, window: (0, 0) };
+        let mut player = Player { vlc, shift, now: None, status: Status::default(), volume: 80, muted: false, shape: Shape::Fit, window: (0, 0), glance: false, seen: true, unseen: None };
         let mut said = Status::default();
         loop {
-            // Without a channel there is nothing to look at.
-            let order = if player.now.is_some() { orders.recv_timeout(Duration::from_millis(120)) } else { orders.recv().map_err(|_| RecvTimeoutError::Disconnected) };
+            // Without a channel there is nothing to look at, and little when it simply plays.
+            let steady = player.now.as_ref().and_then(|n| n.began).is_some_and(|b| b.elapsed() > GOOD);
+            let order = if player.now.is_some() { orders.recv_timeout(Duration::from_millis(if steady { 300 } else { 120 })) } else { orders.recv().map_err(|_| RecvTimeoutError::Disconnected) };
             match order {
                 Ok(order) => waiting(order, &orders).into_iter().for_each(|o| player.obey(o)),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -418,10 +464,10 @@ mod tests {
     #[test]
     fn only_the_last_of_several_channels_is_opened() {
         let (send, orders) = channel();
-        for order in [Order::Pause(true), Order::Volume(30), Order::Play { token: 2, sources: vec![], first: 0 }, Order::Mute(true)] {
+        for order in [Order::Pause(true), Order::Volume(30), Order::Play { token: 2, sources: vec![], first: 0, glance: false }, Order::Mute(true)] {
             send.send(order).unwrap();
         }
-        let all = waiting(Order::Play { token: 1, sources: vec![], first: 0 }, &orders);
+        let all = waiting(Order::Play { token: 1, sources: vec![], first: 0, glance: true }, &orders);
         assert!(matches!(all[..], [Order::Volume(30), Order::Play { token: 2, .. }, Order::Mute(true)]));
     }
 
@@ -469,10 +515,15 @@ mod tests {
             }
         };
         orders.send(Order::Mute(true)).unwrap();
-        orders.send(Order::Play { token: 7, sources: vec![source("https://127.0.0.1:9/none.m3u8"), source(&live)], first: 0 }).unwrap();
+        orders.send(Order::Play { token: 7, sources: vec![source("https://127.0.0.1:9/none.m3u8"), source(&live)], first: 0, glance: true }).unwrap();
         let first = until("plays", &|s| s.phase == Phase::Playing && s.width > 0);
         assert_eq!((first.token, first.source), (7, 1));
-        assert!(first.rewinds);
+        // Behind the page it is not kept. Then somebody watches it.
+        assert!(!first.rewinds);
+        let files = || std::fs::read_dir(&keep).unwrap().flat_map(|d| std::fs::read_dir(d.unwrap().path())).flatten().count();
+        assert_eq!(files(), 0);
+        orders.send(Order::Watch).unwrap();
+        until("can be rewound", &|s| s.rewinds);
         until("went on", &|s| s.at >= 9 && s.phase == Phase::Playing);
         orders.send(Order::Seek(0)).unwrap();
         assert!(!until("rewound", &|s| s.at <= 3 && s.phase == Phase::Playing).live);
@@ -485,6 +536,13 @@ mod tests {
         until("goes on after the pause", &|s| s.phase == Phase::Playing && s.at > paused.at);
         orders.send(Order::Live).unwrap();
         until("is live again", &|s| s.phase == Phase::Playing && s.live && s.at > later.at + 3);
+        assert!(files() > 0);
+        // Minimized, it goes on without the picture.
+        orders.send(Order::Seen(false)).unwrap();
+        let unseen = until("plays without a picture", &|s| s.phase == Phase::Playing && !s.picture);
+        until("goes on unseen", &|s| s.phase == Phase::Playing && s.at > unseen.at + 3);
+        orders.send(Order::Seen(true)).unwrap();
+        until("has its picture again", &|s| s.phase == Phase::Playing && s.picture);
         shift.clean();
         assert!(!keep.exists());
     }

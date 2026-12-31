@@ -1055,7 +1055,7 @@ dependencies = [
 
 [[package]]
 name = "freetv"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "flate2",
  "libloading 0.8.9",
@@ -1069,6 +1069,8 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tokio",
  "url",
+ "webview2-com",
+ "windows-core",
  "windows-sys 0.61.2",
 ]
 

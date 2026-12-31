@@ -1,5 +1,5 @@
 //! The channels: iptv-org's open database of the world's public streams, four
-//! more open lists of free television, the line-ups of three free services, and
+//! more open lists of free television, the line-ups of the free services, and
 //! playlists that the user adds. Kept on the disk, so the program opens at once
 //! and offline.
 
@@ -11,10 +11,11 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const API: &str = "https://iptv-org.github.io/api";
-/// How old the list may be before a new one is fetched.
-const FRESH: Duration = Duration::from_secs(24 * 3600);
+/// How old the line-up of a service may be before it is fetched again. It reaches about
+/// eight hours ahead.
+const LINE_UP: Duration = Duration::from_secs(2 * 3600);
 /// Changes when `Channel` does, so an old file is not read as a new one.
-const FILE: &str = "catalogue-5.json";
+const FILE: &str = "catalogue-6.json";
 /// Streams from the broadcasters' own sites that none of the lists has.
 const MORE: &str = include_str!("../channels.m3u");
 /// Open lists that name only what its broadcaster shows for free, with the country
@@ -33,6 +34,25 @@ pub const SERVICES: [(&str, &str, &str); 3] = [
     ("https://i.mjh.nz/Roku/.channels.json.gz", "https://jmp2.uk/rok-", ".m3u8"),
 ];
 
+/// Smaller free services with advertisements, as the playlists of apsattv.com: their country,
+/// if they have only one, and whether the names begin with a number. Those with the better
+/// names come first. Local Now, LG Channels in America, Vizio, TCL, Xumo, LG Channels in
+/// Britain and elsewhere, Free Live Sports, Fire TV, Tablo, Xiaomi and Galxy.
+const PLAYLISTS: [(&str, &str, bool); 12] = [
+    ("localnow", "US", false),
+    ("uslg", "US", true),
+    ("vizio", "US", false),
+    ("tclplus", "US", false),
+    ("xumo", "US", false),
+    ("gblg", "UK", true),
+    ("lg", "", false),
+    ("freelivesports", "", false),
+    ("firetv", "US", false),
+    ("tablo", "US", false),
+    ("xiaomi", "", false),
+    ("galxy", "US", false),
+];
+
 /// Subscription television. Public collections also hold copies of it that somebody
 /// passes on without a right to; those are left out. What such a brand gives away for
 /// free comes from its own address or from the services below, and stays.
@@ -48,12 +68,14 @@ const PAID: [&str; 110] = [
     "tyc sports", "usa network", "viaplay", "viasat", "warner channel", "warner tv", "willow", "win sports", "win+", "ziggo sport",
 ];
 #[rustfmt::skip]
-const OFFICIAL: [&str; 19] = [
-    "amagi.tv", "amazonaws.com", "cloudfront.net", "enhanced.live", "frequency.stream", "i.mjh.nz", "jmp2.uk", "nbcuni.com", "ottera.tv", "plex.tv", "pluto.tv", "roku.com", "samsung.com", "tubi.io", "tubi.video",
-    "warnermediacdn.com", "wurl.com", "wurl.tv", "xumo.com",
+const OFFICIAL: [&str; 23] = [
+    "amagi.tv", "amazonaws.com", "amdvids.com", "cloudfront.net", "enhanced.live", "frequency.stream", "getpublica.com", "i.mjh.nz", "its-newid.net", "jmp2.uk", "nbcuni.com", "ottera.tv", "plex.tv", "pluto.tv",
+    "roku.com", "samsung.com", "transmit.live", "tubi.io", "tubi.video", "warnermediacdn.com", "wurl.com", "wurl.tv", "xumo.com",
 ];
 /// Free channels whose name begins like one of those brands.
 const FREE: [&str; 1] = ["tsn telesondrio"];
+/// Channels that the database has in another country than the one they broadcast from.
+const PLACES: [(&str, &str); 1] = [("AbazaTV.ru", "GE")];
 /// Short links lead anywhere, so they say nothing about a server.
 const SHORT: [&str; 4] = ["bit.ly", "is.gd", "t.ly", "tinyurl.com"];
 /// A server that passes on so many of these brands is no broadcaster, and nothing is taken from it.
@@ -89,17 +111,12 @@ pub struct Channel {
     pub sources: Vec<Source>,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct Catalogue {
+/// The file. The page reads it as it is, and says when it wants a new one.
+#[derive(Serialize)]
+struct Catalogue {
     /// Seconds since 1970.
-    pub fetched: u64,
-    pub channels: Vec<Channel>,
-}
-
-impl Catalogue {
-    pub fn is_stale(&self) -> bool {
-        now().saturating_sub(self.fetched) > FRESH.as_secs()
-    }
+    fetched: u64,
+    channels: Vec<Channel>,
 }
 
 #[derive(Deserialize)]
@@ -205,7 +222,12 @@ fn key(prefix: &str, text: &str) -> String {
 
 fn merge(channels: Vec<ApiChannel>, streams: Vec<ApiStream>, logos: Vec<ApiLogo>, blocked: Vec<ApiBlocked>, lists: Vec<(Vec<Entry>, &str)>) -> Vec<Channel> {
     let hidden: HashSet<String> = blocked.into_iter().map(|b| b.channel).chain(channels.iter().filter(|c| c.is_nsfw || c.categories.iter().any(|k| k == "xxx")).map(|c| c.id.clone())).collect();
-    let known: HashMap<String, ApiChannel> = channels.into_iter().map(|c| (c.id.clone(), c)).collect();
+    let mut known: HashMap<String, ApiChannel> = channels.into_iter().map(|c| (c.id.clone(), c)).collect();
+    for (id, country) in PLACES {
+        if let Some(channel) = known.get_mut(id) {
+            channel.country = Some(country.into());
+        }
+    }
     // The logo in use, of the channel itself and not of one edition, and not a tiny one.
     let mut best: HashMap<String, (u8, String)> = HashMap::new();
     for logo in logos {
@@ -333,18 +355,31 @@ fn for_adults(entry: &Entry) -> bool {
     entry.groups.iter().any(|g| g == "sinnliche fantasien") || entry.name.to_lowercase().contains("erotic")
 }
 
+/// The sign of an American station, "KGTV" of "KGTV ABC10 News San Diego". Every service
+/// writes the rest in its own way.
+fn station<'a>(name: &'a str, country: &str) -> Option<&'a str> {
+    let sign = name.split([' ', '-']).next()?;
+    (country == "US" && sign.len() == 4 && sign.starts_with(['K', 'W']) && sign.chars().all(|c| c.is_ascii_uppercase())).then_some(sign)
+}
+
 /// Adds what only the free services have. The same channel stands in the line-ups of
 /// many countries: it becomes one card, and the other countries are more sources of it.
 fn join(mut all: Vec<Channel>, services: Vec<Entry>) -> Vec<Channel> {
     let names: HashSet<String> = all.iter().flat_map(|c| std::iter::once(&c.name).chain(&c.also)).map(|n| plain(n)).collect();
     let streams: HashSet<String> = all.iter().flat_map(|c| &c.sources).map(|s| bare(&s.url)).collect();
     let mut places: HashMap<String, usize> = HashMap::new();
+    for (at, channel) in all.iter().enumerate() {
+        if let Some(sign) = station(&channel.name, &channel.country) {
+            places.entry(sign.into()).or_insert(at);
+        }
+    }
     for entry in services {
         let name = plain(&entry.name);
         if name.is_empty() || names.contains(&name) || streams.contains(&bare(&entry.source.url)) || for_adults(&entry) {
             continue;
         }
-        let at = *places.entry(name.clone()).or_insert_with(|| {
+        let place = station(&entry.name, &entry.country).map_or_else(|| name.clone(), Into::into);
+        let at = *places.entry(place).or_insert_with(|| {
             let categories = entry.groups.iter().find_map(|g| genre(g)).map(Into::into).into_iter().collect();
             all.push(Channel { id: key("service", &name), name: entry.name, country: entry.country, categories, also: Vec::new(), logo: entry.logo, sources: Vec::new() });
             all.len() - 1
@@ -460,11 +495,93 @@ async fn listed(http: &reqwest::Client, url: &str) -> Vec<Entry> {
     }
 }
 
+/// The services that have only a playlist, one after another: they stand on one small server.
+async fn playlists(http: &reqwest::Client) -> Vec<Entry> {
+    let mut all = Vec::new();
+    for (name, home, numbered) in PLAYLISTS {
+        all.extend(listed(http, &format!("https://www.apsattv.com/{name}.m3u")).await.into_iter().filter_map(|e| tidy(e, home, numbered)));
+    }
+    all
+}
+
+/// An address without the parts that a television set would fill in, "&ifa=[IFA]", and without
+/// the network address and the browser of whoever wrote it down.
+fn filled(url: &str) -> String {
+    const BLANKS: [&str; 6] = ["[", "{", "%5b", "%7b", "replace_me", "mozilla"];
+    let Some((page, query)) = url.split_once('?') else { return url.into() };
+    // Local Now has eighty of them and needs three.
+    let local = host(url).ends_with(".amdvids.com");
+    let needed = |part: &str| {
+        let (name, value) = part.split_once('=').unwrap_or((part, ""));
+        let person = value.parse::<std::net::IpAddr>().is_ok();
+        if local { matches!(name, "ads.cdnhost" | "ads.playbackid" | "ads.v3") } else { !person && !BLANKS.iter().any(|b| part.to_ascii_lowercase().contains(b)) }
+    };
+    let kept: Vec<&str> = query.split('&').filter(|p| needed(p)).collect();
+    if kept.is_empty() { page.into() } else { format!("{page}?{}", kept.join("&")) }
+}
+
+/// A channel of such a playlist, without what stands around its name: the number that it has
+/// there, a country, and notes.
+fn tidy(mut entry: Entry, home: &str, numbered: bool) -> Option<Entry> {
+    let mut name = entry.name.trim();
+    if numbered && let Some((number, rest)) = name.split_once(' ') && number.len() > 2 && number.chars().all(|c| c.is_ascii_digit()) {
+        name = rest;
+    }
+    entry.country = home.into();
+    loop {
+        name = name.trim_end();
+        if let Some(rest) = name.strip_suffix(" Geo") {
+            (name, entry.source.geo) = (rest, true);
+        } else if let Some(rest) = [" alt", " Alt", " fix", " check"].iter().find_map(|n| name.strip_suffix(n)) {
+            name = rest;
+        } else if let Some((before, note)) = name.strip_suffix(')').and_then(|n| n.rsplit_once('(')).filter(|(b, _)| !b.trim().is_empty()) {
+            match note {
+                "GB" => entry.country = "UK".into(),
+                "EU" | "Asia" | "Worldwide" | "North America" => entry.country = String::new(),
+                _ if note.len() == 2 && note.chars().all(|c| c.is_ascii_uppercase()) => entry.country = note.into(),
+                _ if note.starts_with("Geo") || note.starts_with("GEO") => entry.source.geo = true,
+                _ => break,
+            }
+            name = before;
+        } else {
+            break;
+        }
+    }
+    // What nobody has recognized yet, tests, and the weather of every single town.
+    if name.starts_with(['?', '#']) || name.contains(" to id") || name.contains(" to i.d") || name.ends_with(" TEST") || name.starts_with("LocalNow - ") {
+        return None;
+    }
+    let (name, url) = (name.to_string(), filled(&entry.source.url));
+    if copied(&name, &url).is_some() {
+        return None;
+    }
+    // Most of them have no groups. The names often say it.
+    let local = station(&name, &entry.country).map(|_| "news".to_string());
+    entry.groups = local.into_iter().chain(entry.groups).chain([name.to_lowercase()]).collect();
+    entry.name = name;
+    entry.source.url = url;
+    Some(entry)
+}
+
 /// The line-up of a free service, in the same way: country, id and channel.
-pub async fn fetch_line_up(http: &reqwest::Client, url: &str) -> Vec<(String, String, Item)> {
+pub async fn fetch_line_up(http: &reqwest::Client, folder: &Path, url: &str) -> Vec<(String, String, Item)> {
+    let file = folder.join("line-ups").join(key("", url).trim_start_matches(':'));
+    let age = std::fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok());
+    if age.is_some_and(|a| a < LINE_UP)
+        && let Ok(packed) = tokio::fs::read(&file).await
+    {
+        let all = line_up(&packed);
+        if !all.is_empty() {
+            return all;
+        }
+    }
     let get = async { http.get(url).timeout(Duration::from_secs(45)).send().await?.error_for_status()?.bytes().await };
     match get.await {
-        Ok(packed) => line_up(&packed),
+        Ok(packed) => {
+            // Without it the next start asks again, and no more.
+            let _ = std::fs::create_dir_all(folder.join("line-ups")).and_then(|()| std::fs::write(&file, &packed));
+            line_up(&packed)
+        }
         Err(e) => {
             eprintln!("A line-up of channels did not load: {e}");
             Vec::new()
@@ -472,32 +589,41 @@ pub async fn fetch_line_up(http: &reqwest::Client, url: &str) -> Vec<(String, St
     }
 }
 
-pub fn kept(folder: &Path) -> Option<Catalogue> {
-    serde_json::from_slice(&std::fs::read(folder.join(FILE)).ok()?).ok()
+/// The list of the last time, as JSON.
+pub fn kept(folder: &Path) -> Option<String> {
+    std::fs::read_to_string(folder.join(FILE)).ok().filter(|t| t.ends_with('}'))
 }
 
-pub async fn fetch(http: &reqwest::Client, folder: &Path) -> Result<Catalogue, String> {
+pub async fn fetch(http: &reqwest::Client, folder: &Path) -> Result<String, String> {
     let (channels, streams, logos, blocked) = tokio::try_join!(table(http, "channels"), table(http, "streams"), table(http, "logos"), table(http, "blocklist"))?;
     let (a, b, c, d) = tokio::join!(listed(http, LISTS[0].0), listed(http, LISTS[1].0), listed(http, LISTS[2].0), listed(http, LISTS[3].0));
-    let (pluto, samsung, roku) = tokio::join!(fetch_line_up(http, SERVICES[0].0), fetch_line_up(http, SERVICES[1].0), fetch_line_up(http, SERVICES[2].0));
-    let services = [pluto, samsung, roku].into_iter().zip(SERVICES).flat_map(|(all, (_, before, after))| service(all, before, after)).collect();
+    let (pluto, samsung, roku, more) = tokio::join!(fetch_line_up(http, folder, SERVICES[0].0), fetch_line_up(http, folder, SERVICES[1].0), fetch_line_up(http, folder, SERVICES[2].0), playlists(http));
+    let services = [pluto, samsung, roku].into_iter().zip(SERVICES).flat_map(|(all, (_, before, after))| service(all, before, after)).chain(more).collect();
     let mut lists: Vec<_> = [a, b, c, d].into_iter().zip(LISTS).map(|(entries, (_, home))| (entries, home)).collect();
     lists.push((entries(MORE), ""));
     let made = Catalogue { fetched: now(), channels: join(merge(channels, streams, logos, blocked, lists), services) };
     if made.channels.is_empty() {
         return Err("The list of channels is empty".into());
     }
+    let text = serde_json::to_string(&made).map_err(|e| e.to_string())?;
     // Written aside first: a program that is closed meanwhile keeps the old list.
     let keep = || -> std::io::Result<()> {
         std::fs::create_dir_all(folder)?;
         let aside = folder.join(format!("{FILE}.new"));
-        std::fs::write(&aside, serde_json::to_vec(&made)?)?;
-        std::fs::rename(aside, folder.join(FILE))
+        std::fs::write(&aside, &text)?;
+        std::fs::rename(aside, folder.join(FILE))?;
+        // Those of earlier versions are of no use any more.
+        for old in std::fs::read_dir(folder)?.flatten() {
+            if old.file_name().to_str().is_some_and(|n| n.starts_with("catalogue-") && n != FILE) {
+                let _ = std::fs::remove_file(old.path());
+            }
+        }
+        Ok(())
     };
     if let Err(e) = keep() {
         eprintln!("The list of channels was not saved: {e}");
     }
-    Ok(made)
+    Ok(text)
 }
 
 /// One value of an `#EXTINF` line: `tvg-logo="…"`.
@@ -784,6 +910,33 @@ mod tests {
         let roku = service(line_up(&pack(r#"{"channels":{"r":{"name":"One","groups":["Other","Golf"]}}}"#)), "https://r/", "");
         assert_eq!((roku[0].country.as_str(), roku[0].groups.iter().find_map(|g| genre(g))), ("US", Some("sports")));
         assert!(line_up(b"no archive").is_empty());
+    }
+
+    #[test]
+    fn a_playlist_of_a_service_has_plain_names() {
+        let at = |name: &str, home: &str, numbered: bool| tidy(entries(&format!("#EXTINF:-1,{name}\nhttps://a.amagi.tv/1.m3u8?a=1&did=[DID]&b=%7bB%7d")).remove(0), home, numbered).map(|e| (e.name, e.country, e.source.geo));
+        let is = |name: &str, country: &str, geo: bool| Some((name.to_string(), country.to_string(), geo));
+        assert_eq!(at("1105 Sony One | Action HITS", "UK", true), is("Sony One | Action HITS", "UK", false));
+        assert_eq!(at("123 Go! English (AU) Geo", "", false), is("123 Go! English", "AU", true));
+        assert_eq!(at("5 Minute Crafts Spanish (CL) Alt", "", false), is("5 Minute Crafts Spanish", "CL", false));
+        assert_eq!(at("Zee News (Asia)", "", false), is("Zee News", "", false));
+        assert_eq!(at("WFXB Myrtle Beach SC (FOX)", "US", false), is("WFXB Myrtle Beach SC (FOX)", "US", false));
+        assert_eq!(at("K-Star Golf", "", false), is("K-Star Golf", "", false));
+        assert_eq!(at("LocalNow - Reno", "US", false), None);
+        assert_eq!(at("?? (AU) spanish to i.d", "", false), None);
+        assert_eq!(filled("https://a/1.m3u8?a=1&did=[DID]&b=%7bB%7d&c=2"), "https://a/1.m3u8?a=1&c=2");
+        assert_eq!(filled("https://a/1.m3u8?did=[DID]&ip=192.0.2.1&ua=Mozilla%2F5.0"), "https://a/1.m3u8");
+        assert_eq!(filled("https://s1.localnow.api.cms.amdvids.com/1.m3u8?height=1080&ads.cdnhost=s1&ads.playbackid=A&ads.v3=A&ads.v4=x"), "https://s1.localnow.api.cms.amdvids.com/1.m3u8?ads.cdnhost=s1&ads.playbackid=A&ads.v3=A");
+    }
+
+    #[test]
+    fn a_station_is_one_channel_under_every_name() {
+        let from = |name: &str, url: &str| tidy(entries(&format!("#EXTINF:-1,{name}\n{url}")).remove(0), "US", false).unwrap();
+        let there = merge(read(r#"[{"id":"WSOC.us","name":"WSOC-DT1","country":"US"}]"#), read(r#"[{"channel":"WSOC.us","url":"https://a/1.m3u8"}]"#), vec![], vec![], vec![]);
+        let all = join(there, vec![from("KGTV ABC10 News San Diego", "https://a/2"), from("KGTV", "https://a/3"), from("WSOC (ABC) News 9", "https://a/4"), from("Kids TV", "https://a/5"), from("Kids Flix", "https://a/6")]);
+        let seen: Vec<_> = all.iter().map(|c| (c.name.as_str(), c.sources.len())).collect();
+        assert_eq!(seen, [("KGTV ABC10 News San Diego", 2), ("Kids Flix", 1), ("Kids TV", 1), ("WSOC-DT1", 2)]);
+        assert_eq!(all[0].categories, ["news"]);
     }
 
     #[test]

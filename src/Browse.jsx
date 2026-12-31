@@ -1,10 +1,11 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CaretLeft, CaretRight, CircleNotch, MagnifyingGlass, Play, Plus, SpeakerHigh, Check, X } from "@phosphor-icons/react";
 import Card, { Logo, useWidth } from "./Card.jsx";
 import { CATEGORIES, categoryName, categoryOf, counted, placeName } from "./channels";
 import { useGuide } from "./guide";
 import { health, want } from "./health";
 import { useLogo } from "./logo";
+import { useNear } from "./near";
 import Now, { Over } from "./Now.jsx";
 import Select from "./Select.jsx";
 import { count, countryName, tr } from "./words";
@@ -103,17 +104,19 @@ function Rail({ name, n, children }) {
   );
 }
 
-/** One row of cards. */
-function Row({ row, card, all }) {
+/** One row of cards. They come when the row is near the window. */
+function Row({ row, card, all, seen }) {
+  const [ref, near] = useNear();
+  useEffect(() => void (near && seen(row)), [near, row]);
   return (
-    <section className="row">
+    <section className="row" ref={ref}>
       <h2>
         <button type="button" onClick={all}>
           {row.name} <CaretRight size={14} weight="bold" />
         </button>
       </h2>
-      <Rail name="row" n={row.list.length}>
-        {row.list.map((c) => card(c, row.list))}
+      <Rail name="row" n={near && row.list.length}>
+        {near && row.list.map((c) => card(c, row.list))}
       </Rail>
     </section>
   );
@@ -166,7 +169,7 @@ function arrows(e) {
   best.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
 }
 
-export default function Browse({ list, countries, rows, own, here, shown, place, category, setCategory, query, setQuery, hero, player, prefs, sound, favour, alive, go, watch, choose }) {
+export default memo(function Browse({ list, countries, rows, own, here, shown, place, category, setCategory, query, setQuery, hero, player, prefs, sound, favour, alive, go, watch, choose, setCovered }) {
   const page = useRef(null);
   const field = useRef(null);
   const [top, setTop] = useState(0);
@@ -176,12 +179,18 @@ export default function Browse({ list, countries, rows, own, here, shown, place,
     page.current.scrollTop = 0;
     setTop(0);
   }, [place, category]);
+  // Under the cards there is nothing to see of the picture.
+  useEffect(() => setCovered(top > 320), [top > 320]);
   useEffect(() => void (searching && field.current?.focus()), [searching, place]);
   useEffect(() => {
     addEventListener("keydown", arrows);
     return () => removeEventListener("keydown", arrows);
   }, []);
-  useEffect(() => void (rows && want([...own, ...rows.flatMap((r) => r.list.slice(0, 9))])), [rows, own]);
+  // Only what somebody sees is asked whether it is on the air.
+  const near = useRef(new Set());
+  const ask = () => rows && want([...own, ...rows.filter((r) => near.current.has(r.name)).flatMap((r) => r.list.slice(0, 9))]);
+  useEffect(() => void ask(), [rows, own]);
+  const seen = (row) => (near.current.add(row.name), ask());
   const guide = useGuide(useMemo(() => [...new Set([hero, ...own])].filter(Boolean), [hero, own]));
 
   // The categories that there are here, in the order of the list in channels.js.
@@ -241,7 +250,7 @@ export default function Browse({ list, countries, rows, own, here, shown, place,
           </div>
         )}
         {rows ? (
-          rows.map((r) => <Row key={`${r.place.kind}${r.place.value || ""}${r.category || ""}${r.name}`} row={r} card={card} all={() => go(r.place, r.category)} />)
+          rows.map((r) => <Row key={`${r.place.kind}${r.place.value || ""}${r.category || ""}${r.name}`} row={r} card={card} seen={seen} all={() => go(r.place, r.category)} />)
         ) : (
           <section className="row">
             <h2>
@@ -276,4 +285,4 @@ export default function Browse({ list, countries, rows, own, here, shown, place,
       </div>
     </main>
   );
-}
+});
